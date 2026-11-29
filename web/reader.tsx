@@ -1,0 +1,325 @@
+import React, { useEffect, useState } from "react";
+import {
+  api,
+  date,
+  formatStage,
+  volume,
+  type Detail,
+  type Source,
+  type Usage,
+} from "./api";
+import { Cover } from "./shelf";
+function sourceHref(s: Source | undefined) {
+  try {
+    const u = new URL(s?.url ?? "");
+    return ["https:", "http:"].includes(u.protocol) ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+function Cites({ numbers, sources }: { numbers: number[]; sources: Source[] }) {
+  return (
+    <sup className="cite">
+      {numbers.map((n) => (
+        <a
+          key={n}
+          href={sourceHref(sources[n - 1])}
+          title={sources[n - 1]?.title}
+          aria-label={"Source " + n + ", " + sources[n - 1]?.title}
+          target="_blank"
+          rel="noreferrer"
+        >
+          [{n}]
+        </a>
+      ))}
+    </sup>
+  );
+}
+export function Reader({
+  detail: d,
+  revision,
+  requestCover,
+  search,
+}: {
+  detail: Detail;
+  revision: number | null;
+  requestCover: () => Promise<void>;
+  search: (v: string) => Promise<void>;
+}) {
+  const [create, setCreate] = useState(""),
+    [busy, setBusy] = useState(false),
+    [copied, setCopied] = useState(""),
+    [toc, setToc] = useState(() => window.innerWidth >= 1050);
+  const a = d.article,
+    headings = [
+      ...d.content.sections.map((s, i) => ({
+        id: "section-" + i,
+        title: s.heading,
+      })),
+      { id: "references", title: "References" },
+    ];
+  const existing = new Set(d.related.map((v) => v.title.toLocaleLowerCase())),
+    missing = d.content.related.filter(
+      (t) =>
+        !existing.has(t.toLocaleLowerCase()) &&
+        t.toLowerCase() !== a.title.toLowerCase(),
+    );
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(location.href);
+      setCopied("Link copied");
+    } catch {
+      setCopied("Copy the address from your browser");
+    }
+  }
+  return (
+    <div className="reader">
+      <aside className="toc">
+        <button
+          aria-controls="contents"
+          aria-expanded={toc}
+          onClick={() => setToc(!toc)}
+        >
+          Contents <span aria-hidden="true">{toc ? "−" : "+"}</span>
+        </button>
+        {toc && (
+          <nav id="contents" aria-label="Article contents">
+            <a href="#title">Overview</a>
+            {headings.map((h) => (
+              <a key={h.id} href={"#" + h.id}>
+                {h.title}
+              </a>
+            ))}
+          </nav>
+        )}
+      </aside>
+      <article className="manuscript">
+        <header>
+          <small>
+            {a.category} <b> / </b> Volume {volume(a.id)}
+          </small>
+          <h1 id="title">{a.title}</h1>
+          <p className="metadata">
+            Created {date(a.created)} · Reviewed {date(d.reviewed)}
+          </p>
+          {revision && (
+            <p className="metadata">
+              Historical edition ·{" "}
+              <a href={"/articles/" + a.id}>Read current edition</a>
+            </p>
+          )}
+        </header>
+        <p className="lede">
+          {d.content.summary}
+          <Cites numbers={d.content.summaryCitations} sources={d.sources} />
+        </p>
+        {d.content.sections.map((section, i) => (
+          <section key={i} id={"section-" + i}>
+            <h2>{section.heading}</h2>
+            {section.paragraphs.map((p, j) => (
+              <p key={j}>
+                {p.text}
+                <Cites numbers={p.citations} sources={d.sources} />
+              </p>
+            ))}
+          </section>
+        ))}
+        <section className="references" id="references">
+          <h2>References</h2>
+          <ol>
+            {d.sources.map((s, i) => (
+              <li key={i}>
+                <a href={sourceHref(s)} target="_blank" rel="noreferrer">
+                  {s.title}
+                </a>
+                <small>
+                  {s.domain} ·{" "}
+                  {s.published ? "Published " + date(s.published) + " · " : ""}
+                  Retrieved {date(s.retrieved)}
+                </small>
+              </li>
+            ))}
+          </ol>
+        </section>
+        {!!(d.related.length || missing.length) && (
+          <section className="related">
+            <h2>Related volumes</h2>
+            <div>
+              {d.related.map((v) => (
+                <a key={v.id} href={"/articles/" + v.id}>
+                  {v.title}
+                </a>
+              ))}
+              {missing.map((t) => (
+                <button
+                  className="unwritten"
+                  key={t}
+                  onClick={() => setCreate(t)}
+                  aria-label={"Research new topic " + t}
+                >
+                  {t} <span>+</span>
+                </button>
+              ))}
+            </div>
+            {create && (
+              <div className="confirm">
+                <p>Research “{create}” for your library?</p>
+                <div className="actions">
+                  <button
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await search(create);
+                      } finally {
+                        setBusy(false);
+                        setCreate("");
+                      }
+                    }}
+                  >
+                    Start research
+                  </button>
+                  <button onClick={() => setCreate("")}>Cancel</button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+        <footer className="colophon">
+          <p>
+            Written and reviewed by AI. The cited sources are available for
+            independent reading.
+          </p>
+          <details>
+            <summary>Revision history ({d.revisions.length})</summary>
+            <ol>
+              {d.revisions.map((r, i) => (
+                <li key={r.id}>
+                  <a href={"/articles/" + a.id + "?revision=" + r.id}>
+                    Edition {d.revisions.length - i}
+                  </a>{" "}
+                  · {date(r.created)}
+                </li>
+              ))}
+            </ol>
+          </details>
+        </footer>
+      </article>
+      <aside className="plate">
+        <Cover article={a} />
+        <div>
+          <small>Library copy · {volume(a.id)}</small>
+          <button onClick={() => void copy()}>
+            {copied || "Copy article link"}
+          </button>
+          <button
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await requestCover();
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {a.cover ? "Regenerate cover" : "Generate cover"}
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}
+export function UsageView() {
+  const [data, setData] = useState<Usage | null>(null),
+    [err, setErr] = useState("");
+  useEffect(() => {
+    api<Usage>("/usage")
+      .then(setData)
+      .catch((e) => setErr(e.message));
+  }, []);
+  return (
+    <main className="usage">
+      <h1>API usage</h1>
+      {err && <p role="alert">{err}</p>}
+      {data ? (
+        <>
+          <div className="usage-total">
+            <div>
+              <small>Total estimated cost</small>
+              <strong>
+                {money(data.rows.reduce((s, r) => s + r.cost, 0))}
+              </strong>
+            </div>
+            <div>
+              <small>Budget reserved</small>
+              <strong>{money(data.reserved)}</strong>
+            </div>
+          </div>
+          {data.rows.length ? (
+            <div
+              className="table-scroll"
+              tabIndex={0}
+              aria-label="API usage by stage"
+            >
+              <table>
+                <caption>Usage by editorial stage</caption>
+                <thead>
+                  <tr>
+                    {[
+                      "Stage",
+                      "Calls",
+                      "Input tokens",
+                      "Cached tokens",
+                      "Output tokens",
+                      "Web searches",
+                      "Images",
+                      "Retries",
+                      "Duration (s)",
+                      "Est. USD",
+                    ].map((h) => (
+                      <th key={h} scope="col">
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.rows.map((row) => (
+                    <tr key={row.stage}>
+                      <th scope="row">{formatStage(row.stage)}</th>
+                      {[
+                        row.calls,
+                        row.input,
+                        row.cached,
+                        row.output,
+                        row.searches,
+                        row.images,
+                        row.retries,
+                        Math.round(row.duration / 1000),
+                        money(row.cost),
+                      ].map((v, i) => (
+                        <td key={i}>{v}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p>No API usage recorded.</p>
+          )}
+        </>
+      ) : (
+        !err && <p role="status">Loading usage…</p>
+      )}
+    </main>
+  );
+}
+const money = (n: number) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  }).format(n);

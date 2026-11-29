@@ -1,0 +1,343 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { readFile, stat } from "node:fs/promises";
+import { extname, resolve } from "node:path";
+import {
+  all,
+  candidates,
+  dir,
+  enqueue,
+  norm,
+  now,
+  one,
+  run,
+  search,
+  setting,
+  transaction,
+} from "./db.ts";
+import { allowed, digest, session, valid } from "./auth.ts";
+const port = setting("PORT", 4783, 1, 65535),
+  origin = process.env.ORIGIN || "https://encyclopedia.vincentmossman.com";
+const production = new URL(origin).protocol === "https:";
+if (!production && new URL(origin).hostname !== "127.0.0.1")
+  throw new Error("Use HTTPS or a local loopback origin");
+const cookie = production ? "__Host-encyclopedia" : "encyclopedia-dev";
+const cookieAttrs =
+  "; Path=/; HttpOnly; SameSite=Strict" + (production ? "; Secure" : "");
+class Failure extends Error {
+  code: number;
+  constructor(code: number, msg: string) {
+    super(msg);
+    this.code = code;
+  }
+}
+function reject(code: number, msg: string): never {
+  throw new Failure(code, msg);
+}
+function json(res: ServerResponse, data: unknown) {
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(data));
+}
+async function body(req: IncomingMessage) {
+  if (req.headers["content-type"]?.split(";")[0] !== "application/json")
+    reject(415, "Send JSON");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const part of req) {
+    size += part.length;
+    if (size > 8192) reject(413, "Request too large");
+    chunks.push(part);
+  }
+  try {
+    const b = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+    if (!b || typeof b !== "object" || Array.isArray(b)) throw Error();
+    return b;
+  } catch {
+    reject(400, "Invalid JSON");
+  }
+}
+const dist = resolve("dist");
+const mime: Record<string, string> = {
+  ".txt": "text/plain; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+async function file(res: ServerResponse, path: string) {
+  try {
+    if (!(await stat(path)).isFile()) reject(404, "File missing");
+    const bytes = await readFile(path);
+    res.setHeader(
+      "Content-Type",
+      mime[extname(path)] || "application/octet-stream",
+    );
+    res.end(bytes);
+  } catch {
+    reject(404, "File missing");
+  }
+}
+function jobView(j: Record<string, any>) {
+  const { choices = [] } = JSON.parse(j.state);
+  const stages = all(
+    "SELECT stage,'completed' AS status FROM stages WHERE job_id=? ORDER BY id",
+    j.id,
+  );
+  const uncertain = !!one(
+    "SELECT 1 FROM calls WHERE job_id=? AND status='uncertain' LIMIT 1",
+    j.id,
+  );
+  return {
+    uncertain,
+    id: j.id,
+    query: j.query,
+    stage: j.stage,
+    status: j.status,
+    error: j.error,
+    kind: j.kind,
+    article_id: j.article_id,
+    choices,
+    stages,
+  };
+}
+async function route(req: IncomingMessage, res: ServerResponse) {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader(
+    "Content-Security-Policy",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+  );
+  const url = new URL(req.url || "/", origin),
+    path = url.pathname,
+    method = req.method;
+  if (method === "GET" && path === "/api/health")
+    return json(res, { ok: !!one("SELECT 1") });
+  if (!path.startsWith("/api/")) {
+    if (method !== "GET") reject(405, "Method unavailable");
+    if (/^\/assets\/[a-zA-Z0-9_.-]+$/.test(path)) return file(res, dist + path);
+    if (path === "/" || /^\/articles\/\d+\/?$/.test(path) || path === "/usage")
+      return file(res, dist + "/index.html");
+    reject(404, "Page missing");
+  }
+  const token = req.headers.cookie
+    ?.split(";")
+    .map((s) => s.trim())
+    .find((s) => s.startsWith(cookie + "="))
+    ?.slice(cookie.length + 1);
+  const user =
+    token &&
+    one(
+      "SELECT * FROM sessions WHERE token=? AND expires>?",
+      digest(token),
+      Date.now(),
+    );
+  if (method === "GET" && path === "/api/session")
+    return json(res, { authenticated: !!user, csrf: user ? user.csrf : null });
+  if (method === "POST" && req.headers.origin !== origin)
+    reject(403, "Invalid request origin");
+  if (method === "POST" && path === "/api/login") {
+    if (!allowed("login", 20, 15 * 60000))
+      reject(429, "Too many sign-in attempts. Try again later.");
+    const b = await body(req);
+    if (
+      typeof b.password !== "string" ||
+      b.password.length > 1024 ||
+      !(await valid(b.password))
+    )
+      reject(401, "Invalid owner password");
+    const s = session();
+    res.setHeader(
+      "Set-Cookie",
+      cookie + "=" + s.token + cookieAttrs + "; Max-Age=604800",
+    );
+    return json(res, { authenticated: true, csrf: s.csrf });
+  }
+  if (!user) reject(401, "Sign in to your library");
+  if (method === "POST" && req.headers["x-csrf-token"] !== user.csrf)
+    reject(403, "Session token invalid");
+  if (method === "POST") {
+    const b = await body(req);
+    if (path === "/api/logout") {
+      run("DELETE FROM sessions WHERE token=?", user.token);
+      res.setHeader("Set-Cookie", cookie + "=" + cookieAttrs + "; Max-Age=0");
+      return json(res, {});
+    }
+    if (!allowed("mutations", 90, 60000))
+      reject(429, "Please wait before continuing");
+    if (path === "/api/search") {
+      if (typeof b.query !== "string" || b.query.length > 512 || !norm(b.query))
+        reject(400, "Enter a topic or question (up to 512 characters)");
+      return json(res, search(b.query));
+    }
+    const action = path.match(/^\/api\/jobs\/(\d+)\/(cancel|retry|clarify)$/);
+    if (action)
+      return json(
+        res,
+        transaction(() => {
+          const job = one("SELECT * FROM jobs WHERE id=?", action[1]);
+          if (!job) reject(404, "Job missing");
+          if (action[2] === "cancel") {
+            if (!["queued", "running", "clarify"].includes(job.status))
+              reject(409, "Job already stopped");
+            run(
+              "UPDATE jobs SET status=CASE WHEN status='running' THEN 'cancelling' ELSE 'cancelled' END,updated=? WHERE id=?",
+              now(),
+              job.id,
+            );
+          } else if (action[2] === "retry") {
+            if (
+              !["failed", "cancelled"].includes(job.status) ||
+              job.attempts >= setting("MAX_ATTEMPTS", 3, 1, 10)
+            )
+              reject(409, "Retry unavailable");
+            if (
+              one(
+                "SELECT 1 FROM calls WHERE job_id=? AND status='uncertain'",
+                job.id,
+              ) &&
+              b.confirmAdditionalCharge !== true
+            )
+              reject(
+                409,
+                "Confirm the possible additional charge to retry this job",
+              );
+            if (
+              one(
+                "SELECT 1 FROM calls WHERE job_id=? AND status='open' AND response_id IS NULL",
+                job.id,
+              )
+            )
+              reject(409, "Wait for the active provider request");
+            run(
+              "UPDATE jobs SET status='queued',error='',attempts=attempts+1,updated=? WHERE id=?",
+              now(),
+              job.id,
+            );
+          } else {
+            const state = JSON.parse(job.state);
+            if (job.status !== "clarify" || !state.choices.includes(b.choice))
+              reject(400, "Select one of the offered topics");
+            run(
+              "UPDATE jobs SET state=?,status='queued',updated=? WHERE id=?",
+              JSON.stringify({ ...state, choice: b.choice, choices: [] }),
+              now(),
+              job.id,
+            );
+          }
+          return { jobId: job.id };
+        }),
+      );
+    const cover = path.match(/^\/api\/articles\/(\d+)\/cover$/);
+    if (cover)
+      return json(
+        res,
+        transaction(() => {
+          const a = one("SELECT * FROM articles WHERE id=?", cover[1]);
+          if (!a) reject(404, "Volume missing");
+          const pending = one(
+            "SELECT id FROM jobs WHERE article_id=? AND kind='cover' AND status IN ('queued','running')",
+            a.id,
+          );
+          return { jobId: pending?.id ?? enqueue("cover", a.title, a.id) };
+        }),
+      );
+    reject(404, "Action missing");
+  }
+  if (method !== "GET") reject(405, "Method unavailable");
+  if (path === "/api/library") {
+    const page = Number(url.searchParams.get("page") || 1);
+    if (!Number.isSafeInteger(page) || page < 1 || page > 1e7)
+      reject(400, "Invalid page");
+    const jobs = all(
+      "SELECT * FROM jobs WHERE status!='completed' OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 12) ORDER BY id DESC LIMIT 80",
+    );
+    return json(res, {
+      articles: all(
+        "SELECT * FROM articles ORDER BY id LIMIT 24 OFFSET ?",
+        (page - 1) * 24,
+      ),
+      total: one("SELECT count(*) n FROM articles")!.n,
+      jobs: jobs.map(jobView),
+      pageSize: 24,
+    });
+  }
+  if (path === "/api/suggest")
+    return json(res, {
+      articles: candidates((url.searchParams.get("q") || "").slice(0, 512))
+        .filter((a) => a.published)
+        .slice(0, 8),
+    });
+  if (path === "/api/usage")
+    return json(res, {
+      rows: all(
+        "SELECT stage,count(*) calls,sum(input) input,sum(output) output,sum(cached) cached,sum(searches) searches,sum(images) images,sum(cost) cost,sum(duration) duration,sum(retries) retries FROM calls GROUP BY stage",
+      ),
+      reserved: one(
+        "SELECT coalesce(sum(reserved),0) n FROM calls WHERE status!='settled'",
+      )!.n,
+    });
+  const match = path.match(/^\/api\/(articles|covers)\/(\d+)$/);
+  if (match) {
+    const a = one("SELECT * FROM articles WHERE id=?", match[2]);
+    if (!a) reject(404, "Volume missing");
+    if (match[1] === "covers") {
+      if (!a.cover) reject(404, "Cover pending");
+      return file(res, resolve(dir, "covers", a.id + ".webp"));
+    }
+    const revisions = all(
+      "SELECT id,created FROM revisions WHERE article_id=? ORDER BY id DESC",
+      a.id,
+    );
+    const r = one(
+      "SELECT * FROM revisions WHERE article_id=? AND id=?",
+      a.id,
+      url.searchParams.get("revision") || revisions[0]?.id || 0,
+    );
+    if (!r) reject(404, "Revision unavailable");
+    const content = JSON.parse(r.content),
+      related = (content.related || []).flatMap((t: string) =>
+        all(
+          "SELECT id,title FROM articles WHERE canonical=? AND published=1 AND id!=?",
+          norm(t),
+          a.id,
+        ),
+      );
+    return json(res, {
+      article: a,
+      content,
+      sources: JSON.parse(r.sources),
+      reviewed: r.created,
+      related,
+      revisions,
+    });
+  }
+  reject(404, "Endpoint missing");
+}
+const server = createServer(
+  { requestTimeout: 15000, headersTimeout: 10000, maxHeaderSize: 8192 },
+  (req, res) => {
+    route(req, res).catch((e) => {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      res.statusCode = e instanceof Failure ? e.code : 500;
+      json(res, {
+        error:
+          e instanceof Failure ? e.message : "Request could not be completed",
+      });
+    });
+  },
+);
+server.listen(port, "127.0.0.1", () =>
+  console.log("Encyclopedia listening on 127.0.0.1:" + port),
+);

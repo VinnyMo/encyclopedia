@@ -1,0 +1,394 @@
+import { writeFileSync, renameSync } from "node:fs";
+import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import {
+  all,
+  candidates,
+  dir,
+  enqueue,
+  norm,
+  now,
+  one,
+  run,
+  setting,
+  transaction,
+} from "./db.ts";
+type Row = Record<string, any>;
+export interface Provider {
+  perform: (
+    stage: string,
+    input: any,
+    hooks: { sent: (id: string) => void; responseId?: string },
+  ) => Promise<{ data: any; usage: any }>;
+  reserveCost: (stage: string) => number;
+  modelFor?: (stage: string) => string;
+}
+const completed = "completed";
+function advance(job: Row, state: Row, stage: string, status = "queued") {
+  run(
+    "INSERT INTO stages(job_id,stage,created) VALUES(?,?,?)",
+    job.id,
+    job.stage,
+    now(),
+  );
+  run(
+    "UPDATE jobs SET stage=?,status=?,state=?,error='',updated=? WHERE id=?",
+    stage,
+    status,
+    JSON.stringify(state),
+    now(),
+    job.id,
+  );
+}
+function attach(job: Row, id: number) {
+  run("UPDATE jobs SET article_id=? WHERE id=?", id, job.id);
+  run("UPDATE history SET article_id=? WHERE job_id=?", id, job.id);
+}
+function resolveSubject(job: Row, state: Row, result: Row) {
+  if (result.action === "clarify") {
+    if (state.choice)
+      throw new Error("Topic remains ambiguous after clarification");
+    advance(
+      job,
+      { ...state, choices: result.choices },
+      "Identifying topic",
+      "clarify",
+    );
+    return;
+  }
+  const key = norm(result.title);
+  if (!key) throw new Error("Invalid topic title");
+  let article =
+    one("SELECT * FROM articles WHERE canonical=?", key) ??
+    one(
+      "SELECT a.* FROM articles a JOIN aliases x ON x.article_id=a.id WHERE x.term=?",
+      key,
+    );
+  if (!article) {
+    const id = Number(
+      run(
+        "INSERT INTO articles(title,canonical,category,created) VALUES(?,?,?,?)",
+        result.title,
+        key,
+        result.category,
+        now(),
+      ).lastInsertRowid,
+    );
+    article = one("SELECT * FROM articles WHERE id=?", id)!;
+    run(
+      "INSERT INTO catalog(rowid,title,body) VALUES(?,?,'')",
+      id,
+      article.title,
+    );
+    enqueue("cover", article.title, id);
+  }
+  attach(job, article.id);
+  if (article.published && result.action === "revisit") {
+    if (!state.choice)
+      run("INSERT OR IGNORE INTO aliases VALUES(?,?)", job.term, article.id);
+    advance(job, state, "Published", completed);
+    return;
+  }
+  advance(
+    job,
+    { ...state, title: article.title, category: article.category },
+    "Researching",
+  );
+}
+function publish(job: Row, state: Row) {
+  if (
+    !state.review?.approved ||
+    !state.draft ||
+    !state.research?.sources?.length
+  )
+    throw new Error("Editorial approval or source registry missing");
+  const { draft, research } = state;
+  const stamp = now();
+  const latest =
+    one("SELECT max(id) rev FROM revisions WHERE article_id=?", job.article_id)
+      ?.rev ?? null;
+  if (latest !== state.baseRevision)
+    throw new Error(
+      "Another revision was published. Submit the question again to incorporate it.",
+    );
+  const calls = all(
+    "SELECT stage,model,response_id,cost FROM calls WHERE job_id=?",
+    job.id,
+  );
+  run(
+    "INSERT INTO revisions(article_id,created,content,sources,metadata) VALUES(?,?,?,?,?)",
+    job.article_id,
+    stamp,
+    JSON.stringify(draft),
+    JSON.stringify(research.sources),
+    JSON.stringify({
+      query: job.query,
+      review: state.review,
+      annotations: research.annotations ?? [],
+      consulted: research.consulted ?? [],
+      calls,
+      jobId: job.id,
+    }),
+  );
+  run(
+    "UPDATE articles SET summary=?,published=1 WHERE id=?",
+    draft.summary,
+    job.article_id,
+  );
+  run(
+    "UPDATE catalog SET body=? WHERE rowid=?",
+    [
+      draft.summary,
+      ...draft.sections.flatMap((s: Row) =>
+        s.paragraphs.map((p: Row) => p.text),
+      ),
+    ].join("\n"),
+    job.article_id,
+  );
+  for (const term of state.choice
+    ? [norm(state.title)]
+    : [job.term, norm(state.title)])
+    run("INSERT OR IGNORE INTO aliases VALUES(?,?)", term, job.article_id);
+  advance(job, {}, "Published", completed);
+}
+function taskInput(job: Row, state: Row) {
+  const article = job.article_id
+    ? one("SELECT * FROM articles WHERE id=?", job.article_id)
+    : null;
+  const prior = article?.published
+    ? one(
+        "SELECT content,sources FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+        article.id,
+      )
+    : null;
+  const suggested =
+    job.stage === "Identifying topic"
+      ? [
+          ...candidates(state.choice || job.query),
+          ...all("SELECT * FROM articles ORDER BY id DESC LIMIT 48"),
+        ]
+      : [];
+  return {
+    ...state,
+    query: job.query,
+    choice: state.choice,
+    title: article?.title,
+    category: article?.category,
+    prior: prior
+      ? { ...JSON.parse(prior.content), sources: JSON.parse(prior.sources) }
+      : null,
+    candidates: [
+      ...new Map(
+        suggested.map((a) => [
+          a.id,
+          {
+            id: a.id,
+            title: a.title,
+            category: a.category,
+            summary: a.summary.slice(0, 400),
+          },
+        ]),
+      ).values(),
+    ],
+  };
+}
+function reserve(job: Row, amount: number, model: string) {
+  if (!Number.isFinite(amount) || amount <= 0)
+    throw new Error("Invalid stage cost reservation");
+  const today = now().slice(0, 10);
+  const sum = (where: string, ...args: (string | number)[]) =>
+    Number(
+      one(
+        "SELECT coalesce(sum(CASE WHEN c.status='settled' THEN c.cost ELSE c.reserved END),0) AS n FROM calls c JOIN jobs j ON j.id=c.job_id WHERE " +
+          where,
+        ...args,
+      )?.n,
+    );
+  const recent = (date: string) =>
+    sum("(c.created>=? OR c.status IN ('open','uncertain'))", date);
+  if (
+    recent(today) + amount > setting("DAILY_LIMIT_USD", 3) ||
+    recent(today.slice(0, 7)) + amount > setting("MONTHLY_LIMIT_USD", 20)
+  )
+    throw new Error("Spending limit reached");
+  // Include the originating librarian call as soon as its job is attached.
+  const total = job.article_id
+    ? sum("j.article_id=?", job.article_id)
+    : sum("j.id=?", job.id);
+  if (total + amount > setting("ARTICLE_LIMIT_USD", 2))
+    throw new Error("Volume spending limit reached");
+  return Number(
+    run(
+      "INSERT INTO calls(job_id,stage,model,created,status,reserved,retries) VALUES(?,?,?,?,'open',?,?)",
+      job.id,
+      job.stage,
+      model,
+      now(),
+      amount,
+      job.attempts - 1,
+    ).lastInsertRowid,
+  );
+}
+function settle(id: number, usage: Row, elapsed: number) {
+  run(
+    "UPDATE calls SET status='settled',input=?,output=?,cached=?,searches=?,images=?,cost=?,duration=? WHERE id=?",
+    usage.input || 0,
+    usage.output || 0,
+    usage.cached || 0,
+    usage.searches || 0,
+    usage.images || 0,
+    usage.cost || 0,
+    elapsed,
+    id,
+  );
+}
+export function recover() {
+  transaction(() => {
+    run(
+      "UPDATE calls SET status='uncertain' WHERE status='open' AND (response_id IS NULL OR stage='Illustrating')",
+    );
+    run(
+      "UPDATE jobs SET status='failed',error='Provider outcome unknown. Check provider usage before explicitly retrying.' WHERE status='running' AND id IN (SELECT job_id FROM calls WHERE status='uncertain')",
+    );
+    run("UPDATE jobs SET status='queued' WHERE status='running'");
+    run("UPDATE jobs SET status='cancelled' WHERE status='cancelling'");
+  });
+}
+export async function tick(provider: Provider) {
+  const job = transaction(() => {
+    // Run article revisions in resolution order, with independent cover work.
+    const j =
+      one(`SELECT j.* FROM jobs j WHERE j.status='queued' AND (j.article_id IS NULL OR j.kind='cover' OR NOT EXISTS
+      (SELECT 1 FROM jobs k WHERE k.id!=j.id AND k.article_id=j.article_id AND k.kind='article'
+       AND (k.status='running' OR (k.status='queued' AND k.id<j.id)))) ORDER BY j.id LIMIT 1`);
+    if (j)
+      run("UPDATE jobs SET status='running',updated=? WHERE id=?", now(), j.id);
+    return j;
+  });
+  if (!job) return false;
+  let callId = 0;
+  let usage: Row | undefined;
+  const start = Date.now();
+  try {
+    const state = JSON.parse(job.state);
+    if (job.stage === "Publishing") {
+      transaction(() => publish(job, state));
+      return true;
+    }
+    const pending = one(
+      "SELECT * FROM calls WHERE job_id=? AND stage=? AND status='open' ORDER BY id DESC LIMIT 1",
+      job.id,
+      job.stage,
+    );
+    const input = taskInput(job, state);
+    if (job.stage === "Researching")
+      state.baseRevision =
+        one(
+          "SELECT max(id) rev FROM revisions WHERE article_id=?",
+          job.article_id,
+        )?.rev ?? null;
+    callId =
+      pending?.id ??
+      transaction(() =>
+        reserve(
+          job,
+          provider.reserveCost(job.stage),
+          provider.modelFor?.(job.stage) ?? "fixture",
+        ),
+      );
+    const response = await provider.perform(job.stage, input, {
+      responseId: pending?.response_id,
+      sent: (id) => {
+        run("UPDATE calls SET response_id=? WHERE id=?", id, callId);
+      },
+    });
+    usage = response.usage;
+    transaction(() => {
+      settle(callId, response.usage, Date.now() - start);
+      if (
+        one("SELECT status FROM jobs WHERE id=?", job.id)?.status ===
+        "cancelling"
+      ) {
+        run("UPDATE jobs SET status='cancelled' WHERE id=?", job.id);
+        return;
+      }
+      const data = response.data;
+      switch (job.stage) {
+        case "Identifying topic":
+          resolveSubject(job, state, data);
+          break;
+        case "Researching":
+          advance(job, { ...state, research: data }, "Writing");
+          break;
+        case "Writing":
+        case "Editing":
+          advance(job, { ...state, draft: data }, "Reviewing");
+          break;
+        case "Reviewing":
+          if (!data.approved && state.corrections)
+            throw new Error("Revision still requires editorial corrections");
+          advance(
+            job,
+            { ...state, review: data, corrections: !data.approved },
+            data.approved ? "Publishing" : "Editing",
+          );
+          break;
+        case "Illustrating": {
+          const target = resolve(dir, "covers", job.article_id + ".webp"),
+            temp = target + "." + randomUUID();
+          writeFileSync(temp, data.webp, { mode: 0o600 });
+          renameSync(temp, target);
+          run("UPDATE articles SET cover=1 WHERE id=?", job.article_id);
+          advance(job, {}, "Illustrated", completed);
+          break;
+        }
+        default:
+          throw new Error("Invalid stage");
+      }
+    });
+  } catch (e) {
+    const error = e as Error & {
+      usage?: Row;
+      safeToRetry?: boolean;
+      definite?: boolean;
+    };
+    const elapsed = Date.now() - start;
+    transaction(() => {
+      if (callId) {
+        if (usage || error.usage || error.safeToRetry)
+          settle(callId, usage || error.usage || {}, elapsed);
+        else if (
+          !one("SELECT response_id FROM calls WHERE id=?", callId)
+            ?.response_id ||
+          error.definite ||
+          job.stage === "Illustrating"
+        )
+          run(
+            "UPDATE calls SET status='uncertain',duration=? WHERE id=?",
+            elapsed,
+            callId,
+          );
+      }
+      const ambiguous =
+        callId &&
+        one("SELECT status FROM calls WHERE id=?", callId)?.status ===
+          "uncertain";
+      run(
+        "UPDATE jobs SET status='cancelled' WHERE id=? AND status='cancelling'",
+        job.id,
+      );
+      const message = ambiguous
+        ? "Provider outcome unknown. Review usage before authorizing a retry."
+        : !callId || error.safeToRetry || error.definite || usage
+          ? error.message
+          : "Retrieval interrupted. Retry to reconcile the saved provider response.";
+      run(
+        "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
+        message.slice(0, 250),
+        now(),
+        job.id,
+      );
+    });
+  }
+  return true;
+}

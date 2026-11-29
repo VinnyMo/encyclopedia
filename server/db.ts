@@ -1,0 +1,115 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { mkdirSync } from "node:fs";
+import { resolve } from "node:path";
+process.umask(0o077);
+export const dir = resolve(process.env.DATA_DIR || "data");
+mkdirSync(resolve(dir, "covers"), { recursive: true, mode: 0o700 });
+export const db = new DatabaseSync(resolve(dir, "library.sqlite"));
+db.exec(
+  "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;",
+);
+export function transaction<T>(fn: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+transaction(() => {
+  const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
+  if (version > 1) throw new Error("Database requires a newer version");
+  if (version === 0)
+    db.exec(`
+    CREATE TABLE owner(id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);
+    CREATE TABLE sessions(token TEXT PRIMARY KEY,csrf TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE TABLE limits(kind TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
+    CREATE TABLE articles(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT NOT NULL,canonical TEXT NOT NULL UNIQUE,category TEXT NOT NULL,created TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',cover INTEGER NOT NULL DEFAULT 0,published INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE revisions(id INTEGER PRIMARY KEY,article_id INTEGER NOT NULL REFERENCES articles,created TEXT NOT NULL,content TEXT NOT NULL,sources TEXT NOT NULL,metadata TEXT NOT NULL);
+    CREATE INDEX revision_article ON revisions(article_id,id);
+    CREATE TABLE aliases(term TEXT PRIMARY KEY,article_id INTEGER NOT NULL REFERENCES articles);
+    CREATE VIRTUAL TABLE catalog USING fts5(title,body,tokenize='unicode61 remove_diacritics 2');
+    CREATE TABLE jobs(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,query TEXT NOT NULL,term TEXT NOT NULL,article_id INTEGER REFERENCES articles,stage TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'queued', state TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',attempts INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL,updated TEXT NOT NULL);
+    CREATE INDEX jobs_queue ON jobs(status,id);
+    CREATE TABLE history(id INTEGER PRIMARY KEY,query TEXT NOT NULL,created TEXT NOT NULL,job_id INTEGER REFERENCES jobs,article_id INTEGER REFERENCES articles);
+    CREATE TABLE stages(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES jobs,stage TEXT NOT NULL,created TEXT NOT NULL);
+    CREATE TABLE calls(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES jobs,stage TEXT NOT NULL,model TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,status TEXT NOT NULL,reserved REAL NOT NULL,response_id TEXT,duration INTEGER NOT NULL DEFAULT 0,input INTEGER NOT NULL DEFAULT 0,output INTEGER NOT NULL DEFAULT 0,cached INTEGER NOT NULL DEFAULT 0,searches INTEGER NOT NULL DEFAULT 0,images INTEGER NOT NULL DEFAULT 0,cost REAL NOT NULL DEFAULT 0,retries INTEGER NOT NULL DEFAULT 0);
+    PRAGMA user_version=1;
+  `);
+});
+type Row = Record<string, any>;
+export const one = (sql: string, ...params: SQLInputValue[]) =>
+  db.prepare(sql).get(...params) as Row | undefined;
+export const all = (sql: string, ...params: SQLInputValue[]) =>
+  db.prepare(sql).all(...params) as Row[];
+export const run = (sql: string, ...params: SQLInputValue[]) =>
+  db.prepare(sql).run(...params);
+export const now = () => new Date().toISOString();
+export const norm = (s: string) =>
+  s
+    .normalize("NFKC")
+    .toLowerCase()
+    .trim()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+export function setting(
+  key: string,
+  fallback: number,
+  min = 0,
+  max = Infinity,
+) {
+  const n = Number(process.env[key] ?? fallback);
+  if (!Number.isFinite(n) || n < min || n > max)
+    throw new Error("Invalid " + key);
+  return n;
+}
+export function candidates(q: string) {
+  const terms = norm(q).split(" ").filter(Boolean).slice(0, 16);
+  if (!terms.length) return [];
+  return all(
+    "SELECT a.* FROM catalog JOIN articles a ON a.id=catalog.rowid WHERE catalog MATCH ? ORDER BY rank LIMIT 12",
+    terms.map((t) => '"' + t + '"*').join(" OR "),
+  );
+}
+export function enqueue(kind: string, query: string, id: number | null = null) {
+  const stage = kind === "cover" ? "Illustrating" : "Identifying topic";
+  return Number(
+    run(
+      "INSERT INTO jobs(kind,query,term,article_id,stage,created,updated) VALUES(?,?,?,?,?,?,?)",
+      kind,
+      query,
+      norm(query),
+      id,
+      stage,
+      now(),
+      now(),
+    ).lastInsertRowid,
+  );
+}
+export function search(query: string) {
+  return transaction(() => {
+    const term = norm(query);
+    const hit = one(
+      "SELECT a.id FROM aliases x JOIN articles a ON x.article_id=a.id WHERE x.term=? AND a.published=1",
+      term,
+    );
+    const pending = hit
+      ? null
+      : one(
+          "SELECT id FROM jobs WHERE term=? AND kind='article' AND status IN ('queued','running','clarify') ORDER BY id DESC LIMIT 1",
+          term,
+        );
+    const jobId = hit ? null : (pending?.id ?? enqueue("article", query));
+    run(
+      "INSERT INTO history(query,created,job_id,article_id) VALUES(?,?,?,?)",
+      query,
+      now(),
+      jobId,
+      hit?.id ?? null,
+    );
+    return hit ? { articleId: hit.id } : { jobId };
+  });
+}
