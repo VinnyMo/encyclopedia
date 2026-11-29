@@ -17,6 +17,7 @@ import {
   search,
   setting,
   transaction,
+  retryJob,
 } from "./db.ts";
 import { allowed, digest, session, valid } from "./auth.ts";
 const port = setting("PORT", 4783, 1, 65535),
@@ -85,7 +86,7 @@ async function file(res: ServerResponse, path: string) {
   }
 }
 function jobView(j: Record<string, any>) {
-  const { choices = [] } = JSON.parse(j.state);
+  const { choices = [], review } = JSON.parse(j.state);
   const stages = all(
     "SELECT stage,'completed' AS status FROM stages WHERE job_id=? ORDER BY id",
     j.id,
@@ -96,6 +97,10 @@ function jobView(j: Record<string, any>) {
   );
   return {
     uncertain,
+    issues:
+      j.stage === "Editing" && j.status === "failed"
+        ? review?.issues
+        : undefined,
     id: j.id,
     query: j.query,
     stage: j.stage,
@@ -217,11 +222,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
               )
             )
               reject(409, "Wait for the active provider request");
-            run(
-              "UPDATE jobs SET status='queued',error='',attempts=attempts+1,updated=? WHERE id=?",
-              now(),
-              job.id,
-            );
+            retryJob(job);
           } else {
             const state = JSON.parse(job.state);
             if (job.status !== "clarify" || !state.choices.includes(b.choice))

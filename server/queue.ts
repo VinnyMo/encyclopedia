@@ -267,6 +267,7 @@ export async function tick(provider: Provider) {
   });
   if (!job) return false;
   let callId = 0;
+  let replaying = false;
   let usage: Row | undefined;
   const start = Date.now();
   try {
@@ -287,24 +288,28 @@ export async function tick(provider: Provider) {
           "SELECT max(id) rev FROM revisions WHERE article_id=?",
           job.article_id,
         )?.rev ?? null;
-    callId =
-      pending?.id ??
-      transaction(() =>
-        reserve(
-          job,
-          provider.reserveCost(job.stage),
-          provider.modelFor?.(job.stage) ?? "fixture",
-        ),
-      );
+    const replay = job.stage === "Reviewing" && state.replayReviewId;
+    replaying = Boolean(replay);
+    if (!replay)
+      callId =
+        pending?.id ??
+        transaction(() =>
+          reserve(
+            job,
+            provider.reserveCost(job.stage),
+            provider.modelFor?.(job.stage) ?? "fixture",
+          ),
+        );
     const response = await provider.perform(job.stage, input, {
-      responseId: pending?.response_id,
+      responseId: replay || pending?.response_id,
       sent: (id) => {
         run("UPDATE calls SET response_id=? WHERE id=?", id, callId);
       },
     });
     usage = response.usage;
     transaction(() => {
-      settle(callId, response.usage, Date.now() - start);
+      if (!replay) settle(callId, response.usage, Date.now() - start);
+      delete state.replayReviewId;
       if (
         one("SELECT status FROM jobs WHERE id=?", job.id)?.status ===
         "cancelling"
@@ -324,15 +329,26 @@ export async function tick(provider: Provider) {
         case "Editing":
           advance(job, { ...state, draft: data }, "Reviewing");
           break;
-        case "Reviewing":
-          if (!data.approved && state.corrections)
-            throw new Error("Revision still requires editorial corrections");
+        case "Reviewing": {
+          const edits = one(
+            "SELECT COUNT(*) AS n FROM stages WHERE job_id=? AND stage='Editing'",
+            job.id,
+          )!.n;
+          const hold = !data.approved && edits >= 2;
           advance(
             job,
             { ...state, review: data, corrections: !data.approved },
             data.approved ? "Publishing" : "Editing",
+            hold ? "failed" : "queued",
           );
+          if (hold)
+            run(
+              "UPDATE jobs SET error=? WHERE id=?",
+              "The reviewer requested more changes after two editing passes. Continue editing to address the findings.",
+              job.id,
+            );
           break;
+        }
         case "Illustrating": {
           const target = resolve(dir, "covers", job.article_id + ".webp"),
             temp = target + "." + randomUUID();
@@ -377,11 +393,23 @@ export async function tick(provider: Provider) {
         "UPDATE jobs SET status='cancelled' WHERE id=? AND status='cancelling'",
         job.id,
       );
-      const message = ambiguous
-        ? "Provider outcome unknown. Review usage before authorizing a retry."
-        : !callId || error.safeToRetry || error.definite || usage
-          ? error.message
-          : "Retrieval interrupted. Retry to reconcile the saved provider response.";
+      const expired =
+        replaying &&
+        [404, 410].includes((e as { status?: number }).status ?? 0);
+      if (expired)
+        run(
+          "UPDATE jobs SET state=json_remove(state,'$.replayReviewId') WHERE id=?",
+          job.id,
+        );
+      const message = expired
+        ? "The saved provider review is unavailable. Retry to request a fresh review of this draft."
+        : replaying
+          ? "Could not retrieve the saved review. Retry to retrieve it again."
+          : ambiguous
+            ? "Provider outcome unknown. Review usage before authorizing a retry."
+            : !callId || error.safeToRetry || error.definite || usage
+              ? error.message
+              : "Retrieval interrupted. Retry to reconcile the saved provider response.";
       run(
         "UPDATE jobs SET status='failed',error=?,updated=? WHERE id=? AND status='running'",
         message.slice(0, 250),

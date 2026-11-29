@@ -291,6 +291,16 @@ export function Work({
               </details>
             )}
             {j.error && <p>{j.error}</p>}
+            {!!j.issues?.length && (
+              <details>
+                <summary>Reviewer findings</summary>
+                <ul>
+                  {j.issues.map((issue, i) => (
+                    <li key={i}>{issue}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
             <div className="actions">
               {j.choices?.map((choice) => (
                 <button
@@ -320,7 +330,7 @@ export function Work({
                     });
                   }}
                 >
-                  Retry stage
+                  {j.issues?.length ? "Continue editing" : "Retry stage"}
                 </button>
               )}
               {["queued", "running", "clarify"].includes(j.status) && (

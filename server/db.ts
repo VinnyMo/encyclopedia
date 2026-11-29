@@ -113,3 +113,23 @@ export function search(query: string) {
     return hit ? { articleId: hit.id } : { jobId };
   });
 }
+
+// Older workers settled the review call but discarded its feedback on the second rejection.
+export function retryJob(job: Record<string, any>) {
+  const state = JSON.parse(job.state);
+  if (
+    job.stage === "Reviewing" &&
+    job.error === "Revision still requires editorial corrections"
+  ) {
+    state.replayReviewId = one(
+      "SELECT response_id FROM calls WHERE job_id=? AND stage='Reviewing' AND status='settled' ORDER BY id DESC LIMIT 1",
+      job.id,
+    )?.response_id;
+  }
+  run(
+    "UPDATE jobs SET state=?,status='queued',error='',attempts=attempts+1,updated=? WHERE id=?",
+    JSON.stringify(state),
+    now(),
+    job.id,
+  );
+}
