@@ -42,7 +42,7 @@ Read the deployment script and run it with the explicit domain argument.
 sudo bash /home/maestro/encyclopedia/scripts/deploy.sh --domain encyclopedia.vincentmossman.com
 ```
 
-The first installation asks you to choose a library owner password in the terminal. Save it in your password manager. Subsequent runs preserve the owner. The installer checks the destination, port, active Nginx server names and existing configuration, preserves the prior release and configuration, and checks local API health. It uses Certbot in webroot-only mode, validates Nginx before each graceful reload, and verifies both the origin certificate and the public HTTPS health response. Its final output contains the exact rollback command. The new worker starts after both HTTPS checks succeed. A systemd restart of these two units does not require an Nginx reload.
+The first installation asks you to choose a library owner password in the terminal. Save it in your password manager. Subsequent runs preserve the owner. The installer checks the destination, port, active Nginx server names and existing configuration, preserves the prior release and configuration, and checks local API health. It uses Certbot in webroot-only mode, validates Nginx before each graceful reload, and verifies both the origin certificate and the public HTTPS health response. After a graceful reload, the installer opens fresh TLS connections for up to 60 seconds at the origin and another 60 seconds at the public endpoint. Every attempt validates the hostname and certificate chain. If issuance succeeded on a previous run, the installer can reuse the certificate and existing owner account. Its final output contains the exact rollback command. The new worker starts after both HTTPS checks succeed. A systemd restart of these two units does not require an Nginx reload.
 
 Check the two units, certificate and public health after installation.
 
@@ -58,7 +58,7 @@ To run the optional real provider smoke test after provisioning, use the explici
 
 ## Settings and updates
 
-Edit model, reasoning, price and spending settings with `sudoedit /etc/encyclopedia/application.env`. The installer supplies initial daily, monthly and per-article limits of USD 3, 20 and 2, maximum attempts of 3 and concurrency of 2. The environment reference lists the accepted variable names. Production paths, origin and port are defined by the installer and must match the Nginx upstream and health checks. Keep those three settings out of custom environment overrides. Keep the key in the dedicated worker file. See [API integration](API.md) and the [example environment](../.env.example).
+Edit model, reasoning, price and spending settings with `sudoedit /etc/encyclopedia/application.env`. The installer supplies initial daily, monthly and per-article limits of USD 25, 100 and 10, maximum attempts of 3 and concurrency of 2. The environment reference lists the accepted variable names. Production paths, origin and port are defined by the installer and must match the Nginx upstream and health checks. Keep those three settings out of custom environment overrides. Keep the key in the dedicated worker file. See [API integration](API.md) and the [example environment](../.env.example).
 
 Load general changes with `sudo systemctl restart encyclopedia.service encyclopedia-worker.service`. For key rotation, run the credential helper again, wait until current generation jobs finish and restart only `encyclopedia-worker.service`. The existing key can then be revoked in the OpenAI project.
 

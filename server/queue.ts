@@ -207,15 +207,15 @@ function reserve(job: Row, amount: number, model: string) {
   const recent = (date: string) =>
     sum("(c.created>=? OR c.status IN ('open','uncertain'))", date);
   if (
-    recent(today) + amount > setting("DAILY_LIMIT_USD", 3) ||
-    recent(today.slice(0, 7)) + amount > setting("MONTHLY_LIMIT_USD", 20)
+    recent(today) + amount > setting("DAILY_LIMIT_USD", 25) ||
+    recent(today.slice(0, 7)) + amount > setting("MONTHLY_LIMIT_USD", 100)
   )
     throw new Error("Spending limit reached");
   // Include the originating librarian call as soon as its job is attached.
   const total = job.article_id
     ? sum("j.article_id=?", job.article_id)
     : sum("j.id=?", job.id);
-  if (total + amount > setting("ARTICLE_LIMIT_USD", 2))
+  if (total + amount > setting("ARTICLE_LIMIT_USD", 10))
     throw new Error("Volume spending limit reached");
   return Number(
     run(

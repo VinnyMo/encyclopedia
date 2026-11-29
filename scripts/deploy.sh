@@ -27,7 +27,7 @@ case $mode in
     --rollback) [[ $arg =~ ^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]+$ ]] || usage ;;
     *) usage ;;
 esac
-for tool in nginx systemctl certbot ss flock curl rsync runuser node useradd getent tar realpath python3; do
+for tool in nginx systemctl certbot ss flock curl rsync runuser node useradd getent tar realpath python3 openssl timeout; do
     command -v "$tool" >/dev/null || die "Install missing prerequisite $tool."
 done
 install -d -m 0700 /run/encyclopedia-deploy
@@ -111,7 +111,7 @@ fi
 node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(+(a<22||(a===22&&b<18)));' || die '/usr/bin/node 22.18 or newer is required.'
 [[ -d /etc/nginx/sites-available && -d /etc/nginx/sites-enabled ]] || die 'Expected Debian Nginx sites-available/sites-enabled layout.'
 repo=$(realpath "$(dirname "${BASH_SOURCE[0]}")/..")
-for file in package.json package-lock.json dist/index.html server/http.ts server/worker.ts server/owner.ts node_modules/openai/package.json; do
+for file in scripts/check-health.sh package.json package-lock.json dist/index.html server/http.ts server/worker.ts server/owner.ts node_modules/openai/package.json; do
     [[ -f "$repo/$file" ]] || die "Missing $file. Run npm ci and npm run build in the checkout as its owner."
 done
 [[ ! -L $conf && -d $conf && -O $conf && $(stat -c '%a' "$conf") == 700 ]] || die 'Run scripts/configure-key.sh first.'
@@ -180,9 +180,9 @@ mv -fT "$app/.next-${snap##*/}" "$app/current"
 if [[ ! -f "$conf/application.env" ]]; then
     install -m 0600 /dev/null "$conf/application.env"
     cat > "$conf/application.env" <<'CONFIG'
-DAILY_LIMIT_USD=3
-MONTHLY_LIMIT_USD=20
-ARTICLE_LIMIT_USD=2
+DAILY_LIMIT_USD=25
+MONTHLY_LIMIT_USD=100
+ARTICLE_LIMIT_USD=10
 MAX_ATTEMPTS=3
 CONCURRENCY=2
 CONFIG
@@ -237,8 +237,7 @@ systemctl daemon-reload
 # Owner password input is handled by the unprivileged application CLI, never by Nginx or the network.
 (cd "$app/current" && runuser -u encyclopedia -- env -i PATH=/usr/bin:/bin DATA_DIR="$data" /usr/bin/node --experimental-strip-types server/owner.ts)
 systemctl enable --now encyclopedia.service
-health() { curl -fsS --max-time 8 "$@" | /usr/bin/python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("ok") is not True)'; }
-health --retry 8 --retry-all-errors --retry-delay 1 "http://127.0.0.1:$port/api/health" || die 'Local API health check failed. Inspect journalctl -u encyclopedia.'
+bash "$repo/scripts/check-health.sh" "Local API" 30 --noproxy '*' "http://127.0.0.1:$port/api/health" || die 'Local API health check failed. Inspect journalctl -u encyclopedia.'
 write_http() {
     cat <<HTTP
 $marker
@@ -285,7 +284,12 @@ install_config() {
     systemctl reload nginx
 }
 certdir="/etc/letsencrypt/live/$domain"
-if [[ ! -s "$certdir/fullchain.pem" || ! -L $enabled ]]; then write_http | install_config; fi
+if [[ ! -s "$certdir/fullchain.pem" || ! -s "$certdir/privkey.pem" ]]; then
+    write_http | install_config
+elif [[ ! -L $enabled ]]; then
+    # A previous attempt may have issued the certificate before rolling back.
+    { write_http; write_https; } | install_config
+fi
 certbot certonly --non-interactive --webroot -w "$acme" --cert-name "$domain" -d "$domain" --keep-until-expiring || die 'Certbot failed. Check the existing ACME account, DNS/proxy and public port 80 challenge routing.'
 { write_http; write_https; } | install_config
 install -d -m 0755 "$(dirname "$hook")"
@@ -295,8 +299,12 @@ $marker
 if [ "\$RENEWED_LINEAGE" = "$certdir" ]; then /usr/sbin/nginx -t && /usr/bin/systemctl reload nginx; fi
 HOOK
 chmod 0755 "$hook"
-health --noproxy '*' --resolve "$domain:443:127.0.0.1" "https://$domain/api/health" || die 'Origin HTTPS health check failed.'
-health --retry 3 --retry-delay 2 "https://$domain/api/health" || die 'Public HTTPS health check failed. Check DNS, proxy TLS mode and access rules.'
+bash "$repo/scripts/check-health.sh" "Origin HTTPS" 60 --noproxy '*' --resolve "$domain:443:127.0.0.1" "https://$domain/api/health" || {
+    echo 'Certificate selected by the loopback listener for this SNI hostname:' >&2
+    timeout 5 openssl s_client -connect 127.0.0.1:443 -servername "$domain" </dev/null 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName >&2 || true
+    die 'Origin HTTPS health check failed. Compare the served names above with the configured server_name and certificate.'
+}
+bash "$repo/scripts/check-health.sh" "Public HTTPS" 60 "https://$domain/api/health" || die 'Public HTTPS health check failed. Check DNS, proxy TLS mode and access rules.'
 worker_started=1
 systemctl enable --now encyclopedia-worker.service
 systemctl is-active --quiet encyclopedia-worker || die 'Worker failed to start.'
