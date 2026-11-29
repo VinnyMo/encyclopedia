@@ -163,3 +163,18 @@ export function updateArticle(article: Row) {
   );
   return id;
 }
+
+export function scopeDecision(revision: Row) {
+  const review = JSON.parse(revision.metadata).review;
+  if (review && Object.hasOwn(review, "split"))
+    return { assessed: true, proposal: review.split };
+  const check = one(
+    "SELECT state FROM jobs WHERE kind='scope' AND status='completed' AND article_id=? AND json_extract(state,'$.edition')=? ORDER BY id DESC LIMIT 1",
+    revision.article_id,
+    revision.id,
+  );
+  return {
+    assessed: !!check,
+    proposal: check ? JSON.parse(check.state).proposal : null,
+  };
+}

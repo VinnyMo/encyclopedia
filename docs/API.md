@@ -60,3 +60,9 @@ For a settled smoke run that stopped with “Review omitted required passage and
 ## Incomplete responses
 
 The worker reads the provider's incomplete reason before parsing any output. A confirmed output-token cutoff checkpoints a larger allowance for that stage and settles the original usage. The replacement call must fit the volume budget, including outstanding reservations. For the default text model, the worker grows the allowance up to the documented model ceiling; custom text models use a conservative recovery ceiling of 32,000 tokens. Other incomplete reasons remain visible for owner inspection. Retrying a review held by an older release with only the generic incomplete-status message retrieves the recorded response ID first when available.
+
+### Reader requests and topic scope
+
+Authenticated sentence requests identify the displayed edition, section, paragraph, sentence index and text. The server checks the anchor against the latest edition before queuing work. Reconsider revises the introduction. Expand develops the selected section with additional verified evidence. Ask passes the question and its original context to the librarian. Visualize uses the configured illustrator and volume allowance for a landscape WebP illustration. Each section heading has one figure slot in an edition. Replacing an illustration preserves the previous edition and its text review timestamp. A later rewrite that removes a heading omits its illustration.
+
+New text reviews also assess topic scope. Owners can request this assessment for an existing edition, then accept a suggested companion. Each approval prepares one companion, followed by a revision of the original. Source checks, revision history and per-volume allowances apply to both. Clearing cancelled jobs hides them while retaining usage and job records.

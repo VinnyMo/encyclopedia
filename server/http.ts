@@ -1,3 +1,4 @@
+import { prose, sentences } from "./passages.ts";
 import { extendBudget, budgetFor } from "./budget.ts";
 import {
   createServer,
@@ -20,6 +21,7 @@ import {
   transaction,
   retryJob,
   updateArticle,
+  scopeDecision,
 } from "./db.ts";
 import { allowed, digest, session, valid } from "./auth.ts";
 const port = setting("PORT", 4783, 1, 65535),
@@ -91,6 +93,7 @@ async function file(res: ServerResponse, path: string) {
 }
 function jobView(j: Record<string, any>) {
   const {
+    followupId,
     choices = [],
     review,
     research,
@@ -130,6 +133,7 @@ function jobView(j: Record<string, any>) {
   return {
     uncertain,
     typicalMs,
+    followupId,
     updated: j.updated,
     sources: research?.sources?.length ?? 0,
     hasDraft: !!draft,
@@ -282,6 +286,164 @@ async function route(req: IncomingMessage, res: ServerResponse) {
           return { jobId: job.id };
         }),
       );
+    if (path === "/api/jobs/clear-cancelled") {
+      run(
+        "UPDATE jobs SET state=json_set(state,'$.dismissed',1) WHERE status='cancelled'",
+      );
+      return json(res, {});
+    }
+    const split = path.match(/^\/api\/articles\/(\d+)\/(scope|split)$/);
+    if (split)
+      return json(
+        res,
+        transaction(() => {
+          const a = one(
+            "SELECT * FROM articles WHERE id=? AND published=1",
+            split[1],
+          );
+          const r = one(
+            "SELECT * FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+            split[1],
+          );
+          if (!a || !r || r.id !== b.revision)
+            reject(
+              409,
+              "Reload the current edition before reviewing its scope.",
+            );
+          const decision = scopeDecision(r);
+          if (split[2] === "scope") {
+            if (decision.assessed)
+              reject(409, "Scope review is complete. Reload to view it.");
+            const pending = one(
+              "SELECT id FROM jobs WHERE kind='scope' AND article_id=? AND json_extract(state,'$.edition')=? AND status IN ('queued','running','budget')",
+              a.id,
+              r.id,
+            );
+            if (pending) return { jobId: pending.id };
+            const id = enqueue("scope", a.title, a.id);
+            run(
+              "UPDATE jobs SET stage='Assessing scope',state=? WHERE id=?",
+              JSON.stringify({ edition: r.id }),
+              id,
+            );
+            return { jobId: id };
+          }
+          const plan = decision.proposal;
+          if (!plan || norm(plan.title) === a.canonical)
+            reject(
+              409,
+              "This edition has no distinct companion recommendation.",
+            );
+          const existing = one(
+            "SELECT id FROM jobs WHERE json_extract(state,'$.splitBrief.edition')=? AND json_extract(state,'$.splitBrief.role')='companion' AND status!='cancelled' ORDER BY id DESC LIMIT 1",
+            r.id,
+          );
+          if (existing) return { jobId: existing.id };
+          const id = enqueue("article", plan.title);
+          run(
+            "UPDATE jobs SET state=? WHERE id=?",
+            JSON.stringify({
+              splitBrief: {
+                role: "companion",
+                edition: r.id,
+                originId: a.id,
+                original: a.title,
+                companion: plan.title,
+                reason: plan.reason,
+              },
+            }),
+            id,
+          );
+          return { jobId: id };
+        }),
+      );
+    const selected = path.match(/^\/api\/articles\/(\d+)\/sentence$/);
+    if (selected)
+      return json(
+        res,
+        transaction(() => {
+          const a = one(
+            "SELECT * FROM articles WHERE id=? AND published=1",
+            selected[1],
+          );
+          const r = one(
+            "SELECT id,content FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+            selected[1],
+          );
+          if (!a || !r) reject(404, "Published volume missing");
+          if (r.id !== b.revision)
+            reject(
+              409,
+              "A newer edition is available. Reload the article to select a sentence.",
+            );
+          const draft = JSON.parse(r.content);
+          const overview = b.section === -1;
+          if (
+            ![b.section, b.paragraph, b.index].every(Number.isSafeInteger) ||
+            b.index < 0 ||
+            !(overview
+              ? b.action === "reconsider" && b.paragraph === 0
+              : ["expand", "visualize", "ask"].includes(b.action))
+          )
+            reject(400, "Invalid sentence action");
+          const section = draft.sections[b.section];
+          const paragraph = overview
+            ? { text: draft.summary, citations: draft.summaryCitations }
+            : section?.paragraphs[b.paragraph];
+          const sentence =
+            paragraph &&
+            sentences(prose(paragraph.text, paragraph.citations))[
+              b.index
+            ]?.trim();
+          if (!sentence || sentence !== b.sentence)
+            reject(
+              409,
+              "The selected passage has changed. Reload the article.",
+            );
+          if (
+            b.action === "ask" &&
+            (typeof b.question !== "string" ||
+              !b.question.trim() ||
+              b.question.length > 512)
+          )
+            reject(400, "Enter a question of up to 512 characters.");
+          const selection = {
+            action: b.action,
+            originId: a.id,
+            originTitle: a.title,
+            revision: r.id,
+            heading: section?.heading ?? "",
+            sentence,
+            question: b.action === "ask" ? b.question.trim() : undefined,
+          };
+          const stage =
+            b.action === "ask"
+              ? "Identifying topic"
+              : b.action === "visualize"
+                ? "Illustrating"
+                : "Researching";
+          const query =
+            selection.question ??
+            b.action + " · " + (selection.heading || a.title);
+          const pending = one(
+            "SELECT id FROM jobs WHERE json_extract(state,'$.selection')=? AND status IN ('running','queued','clarify','budget')",
+            JSON.stringify(selection),
+          );
+          if (pending) return { jobId: pending.id };
+          const id = enqueue(
+            b.action === "visualize" ? "figure" : "article",
+            query,
+            b.action === "ask" ? null : a.id,
+          );
+          run(
+            "UPDATE jobs SET stage=?,state=? WHERE id=?",
+            stage,
+            JSON.stringify({ selection, title: a.title, category: a.category }),
+            id,
+          );
+          return { jobId: id };
+        }),
+      );
     const update = path.match(/^\/api\/articles\/(\d+)\/update$/);
     if (update)
       return json(
@@ -317,7 +479,9 @@ async function route(req: IncomingMessage, res: ServerResponse) {
     if (!Number.isSafeInteger(page) || page < 1 || page > 1e7)
       reject(400, "Invalid page");
     const jobs = all(
-      "SELECT * FROM jobs WHERE status!='completed' OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 12) ORDER BY id DESC LIMIT 80",
+      "SELECT * FROM jobs WHERE (status!='cancelled' OR json_extract(state,'$.dismissed') IS NULL) AND (status!='completed' OR id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 12) OR id=?) ORDER BY (id=?) DESC,id DESC LIMIT 80",
+      Number(url.searchParams.get("job")) || 0,
+      Number(url.searchParams.get("job")) || 0,
     );
     return json(res, {
       articles: all(
@@ -345,7 +509,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       )!.n,
     });
   const figureFile = path.match(
-    /^\/api\/figures\/([a-f0-9]{64}\.(?:jpg|png))$/,
+    /^\/api\/figures\/([a-f0-9]{64}\.(?:jpg|png|webp))$/,
   );
   if (figureFile) return file(res, resolve(dir, "figures", figureFile[1]));
   const match = path.match(/^\/api\/(articles|covers)\/(\d+)$/);
@@ -378,7 +542,9 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       article: a,
       content,
       sources: JSON.parse(r.sources),
-      reviewed: r.created,
+      reviewed: JSON.parse(r.metadata).reviewed ?? r.created,
+      scope: scopeDecision(r),
+      sectionFigures: JSON.parse(r.metadata).sectionFigures ?? [],
       figure: JSON.parse(r.metadata).figure ?? null,
       related,
       revisions,

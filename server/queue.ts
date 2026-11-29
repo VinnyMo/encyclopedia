@@ -1,8 +1,8 @@
 import type { Figure } from "./figures.ts";
 import { budgetFor } from "./budget.ts";
-import { writeFileSync, renameSync } from "node:fs";
+import { writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   all,
   candidates,
@@ -59,6 +59,8 @@ function resolveSubject(job: Row, state: Row, result: Row) {
     );
     return;
   }
+  if (state.splitBrief?.role === "companion" && result.action === "create")
+    result = { ...result, title: state.splitBrief.companion };
   const key = norm(result.title);
   if (!key) throw new Error("Invalid topic title");
   let article =
@@ -90,6 +92,13 @@ function resolveSubject(job: Row, state: Row, result: Row) {
     );
     enqueue("cover", article.title, id);
   }
+  if (
+    state.splitBrief?.role === "companion" &&
+    state.splitBrief.originId === article.id
+  )
+    throw new Error(
+      "The proposed companion resolves to the original volume. Review the split recommendation.",
+    );
   attach(job, article.id);
   if (job.allowance > 3)
     run(
@@ -97,8 +106,8 @@ function resolveSubject(job: Row, state: Row, result: Row) {
       job.allowance - 3,
       article.id,
     );
-  if (article.published && result.action === "revisit") {
-    if (!state.choice)
+  if (article.published && result.action === "revisit" && !state.splitBrief) {
+    if (!state.choice && !state.selection)
       run("INSERT OR IGNORE INTO aliases VALUES(?,?)", job.term, article.id);
     advance(job, state, "Published", completed);
     return;
@@ -117,6 +126,16 @@ function publish(job: Row, state: Row, figure: Figure | null) {
   )
     throw new Error("Editorial approval or source registry missing");
   const { draft, research } = state;
+  if (state.splitBrief) {
+    const link =
+      state.splitBrief.role === "original"
+        ? state.splitBrief.companion
+        : state.splitBrief.original;
+    draft.related = [
+      link,
+      ...draft.related.filter((t: string) => norm(t) !== norm(link)),
+    ].slice(0, 8);
+  }
   const stamp = now();
   const latest =
     one("SELECT max(id) rev FROM revisions WHERE article_id=?", job.article_id)
@@ -128,6 +147,8 @@ function publish(job: Row, state: Row, figure: Figure | null) {
         title: state.title,
         category: state.category,
         refresh: state.refresh,
+        selection: state.selection,
+        splitBrief: state.splitBrief,
         choice: state.choice,
       },
       "Researching",
@@ -148,6 +169,14 @@ function publish(job: Row, state: Row, figure: Figure | null) {
       query: job.query,
       review: state.review,
       figure,
+      sectionFigures: (latest
+        ? (JSON.parse(
+            one("SELECT metadata FROM revisions WHERE id=?", latest)!.metadata,
+          ).sectionFigures ?? [])
+        : []
+      ).filter((f: Row) =>
+        draft.sections.some((s: Row) => s.heading === f.heading),
+      ),
       annotations: research.annotations ?? [],
       consulted: research.consulted ?? [],
       calls,
@@ -169,11 +198,30 @@ function publish(job: Row, state: Row, figure: Figure | null) {
     ].join("\n"),
     job.article_id,
   );
-  for (const term of state.choice
+  for (const term of state.selection || state.choice
     ? [norm(state.title)]
     : [job.term, norm(state.title)])
     run("INSERT OR IGNORE INTO aliases VALUES(?,?)", term, job.article_id);
-  advance(job, {}, "Published", completed);
+  let followupId: number | undefined;
+  if (state.splitBrief?.role === "companion") {
+    const brief = state.splitBrief;
+    const id = enqueue("article", brief.original, brief.originId);
+    followupId = id;
+    run(
+      "UPDATE jobs SET stage='Researching',state=? WHERE id=?",
+      JSON.stringify({
+        title: brief.original,
+        splitBrief: { ...brief, role: "original", companion: state.title },
+      }),
+      id,
+    );
+  }
+  advance(
+    job,
+    state.splitBrief ? { splitBrief: state.splitBrief, followupId } : {},
+    "Published",
+    completed,
+  );
 }
 function taskInput(job: Row, state: Row) {
   const article = job.article_id
@@ -192,12 +240,24 @@ function taskInput(job: Row, state: Row) {
             "SELECT * FROM articles WHERE instr(' ' || ? || ' ', ' ' || canonical || ' ')>0 ORDER BY length(canonical) DESC LIMIT 12",
             norm(state.choice || job.query),
           ),
+          ...(state.selection
+            ? all("SELECT * FROM articles WHERE id=?", state.selection.originId)
+            : []),
           ...candidates(state.choice || job.query),
           ...all("SELECT * FROM articles ORDER BY id DESC LIMIT 48"),
         ]
       : [];
   return {
     ...state,
+    originEdition:
+      state.splitBrief?.role === "companion" && job.stage === "Researching"
+        ? JSON.parse(
+            one(
+              "SELECT content FROM revisions WHERE id=?",
+              state.splitBrief.edition,
+            )!.content,
+          )
+        : undefined,
     query: job.query,
     choice: state.choice,
     title: article?.title,
@@ -303,7 +363,7 @@ export async function tick(provider: Provider) {
     // Run article revisions in resolution order, with independent cover work.
     const j =
       one(`SELECT j.* FROM jobs j WHERE j.status='queued' AND (j.article_id IS NULL OR j.kind='cover' OR NOT EXISTS
-      (SELECT 1 FROM jobs k WHERE k.id!=j.id AND k.article_id=j.article_id AND k.kind='article'
+      (SELECT 1 FROM jobs k WHERE k.id!=j.id AND k.article_id=j.article_id AND k.kind IN ('article','figure')
        AND (k.status='running' OR (k.status='queued' AND k.id<j.id)))) ORDER BY j.id LIMIT 1`);
     if (j)
       run("UPDATE jobs SET status='running',updated=? WHERE id=?", now(), j.id);
@@ -343,6 +403,14 @@ export async function tick(provider: Provider) {
       });
       return true;
     }
+    if (
+      job.kind === "scope" &&
+      one("SELECT max(id) id FROM revisions WHERE article_id=?", job.article_id)
+        ?.id !== state.edition
+    )
+      throw new Error(
+        "This edition has changed. Review the current edition instead.",
+      );
     const pending = one(
       "SELECT * FROM calls WHERE job_id=? AND stage=? AND status='open' ORDER BY id DESC LIMIT 1",
       job.id,
@@ -355,6 +423,15 @@ export async function tick(provider: Provider) {
           "SELECT max(id) rev FROM revisions WHERE article_id=?",
           job.article_id,
         )?.rev ?? null;
+    if (
+      job.kind === "figure" &&
+      !input.prior?.sections.some(
+        (s: Row) => s.heading === state.selection.heading,
+      )
+    )
+      throw new Error(
+        "The selected section has changed. Select a sentence in the current edition.",
+      );
     const replay = job.stage === "Reviewing" && state.replayReviewId;
     replaying = Boolean(replay);
     if (!replay)
@@ -400,6 +477,14 @@ export async function tick(provider: Provider) {
       }
       const data = response.data;
       switch (job.stage) {
+        case "Assessing scope":
+          advance(
+            job,
+            { edition: state.edition, proposal: data.split },
+            "Scope reviewed",
+            completed,
+          );
+          break;
         case "Identifying topic":
           resolveSubject(job, state, data);
           break;
@@ -439,7 +524,7 @@ export async function tick(provider: Provider) {
             ]),
           );
           for (const source of data.sources) {
-            const previous = earlier?.sources.find(
+            const previous = (earlier?.sources ?? priorSources).find(
               (s: Row) => s.url === source.url,
             );
             if (!previous?.evidence || !source.evidence) {
@@ -536,9 +621,65 @@ export async function tick(provider: Provider) {
         }
         case "Writing":
         case "Editing":
+          if (state.selection?.action === "expand" && input.prior) {
+            const heading = state.selection.heading;
+            const expanded = data.sections.find(
+              (s: Row) => s.heading === heading,
+            );
+            if (expanded) {
+              data.sections = input.prior.sections.map((s: Row) =>
+                s.heading === heading ? expanded : s,
+              );
+              data.summary = input.prior.summary;
+              data.summaryCitations = input.prior.summaryCitations;
+              data.related = input.prior.related;
+            }
+          }
+          if (state.selection?.action === "reconsider" && input.prior) {
+            data.sections = input.prior.sections;
+            data.related = input.prior.related;
+          }
           advance(job, { ...state, draft: data }, "Reviewing");
           break;
         case "Reviewing": {
+          if (
+            data.approved &&
+            state.selection?.action === "expand" &&
+            input.prior
+          ) {
+            const heading = state.selection.heading;
+            const target = state.draft.sections.find(
+              (s: Row) => s.heading === heading,
+            );
+            const original = input.prior.sections.find(
+              (s: Row) => s.heading === heading,
+            );
+            const length = (s: Row | undefined) =>
+              s?.paragraphs.reduce(
+                (n: number, p: Row) => n + p.text.length,
+                0,
+              ) ?? 0;
+            const previousUrls = new Set(
+              input.prior.sources.map((s: Row) => s.url),
+            );
+            const fresh = (id: number) =>
+              !previousUrls.has(state.research.sources[id - 1]?.url);
+            if (
+              !target ||
+              length(target) <= length(original) ||
+              !target.paragraphs.some((p: Row) => p.citations.some(fresh))
+            ) {
+              data.approved = false;
+              data.needsResearch = state.research.sources.every((s: Row) =>
+                previousUrls.has(s.url),
+              );
+              data.issues = [
+                "Expand the existing section with heading " +
+                  heading +
+                  " using substantive additional text and at least one newly retrieved, verified source cited there.",
+              ];
+            }
+          }
           // Count sources supporting prose, rather than URLs merely listed
           // in the bibliography. All added claims still undergo a fresh review.
           if (
@@ -572,6 +713,46 @@ export async function tick(provider: Provider) {
           break;
         }
         case "Illustrating": {
+          if (job.kind === "figure") {
+            const prior = one(
+              "SELECT * FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+              job.article_id,
+            )!;
+            const metadata = JSON.parse(prior.metadata);
+            const file =
+              createHash("sha256").update(data.webp).digest("hex") + ".webp";
+            mkdirSync(resolve(dir, "figures"), {
+              recursive: true,
+              mode: 0o700,
+            });
+            const target = resolve(dir, "figures", file),
+              temp = target + "." + randomUUID();
+            writeFileSync(temp, data.webp, { mode: 0o600 });
+            renameSync(temp, target);
+            const figures = (metadata.sectionFigures ?? []).filter(
+              (f: Row) => f.heading !== state.selection.heading,
+            );
+            figures.push({
+              heading: state.selection.heading,
+              caption: state.selection.sentence,
+              file,
+            });
+            run(
+              "INSERT INTO revisions(article_id,created,content,sources,metadata) VALUES(?,?,?,?,?)",
+              job.article_id,
+              now(),
+              prior.content,
+              prior.sources,
+              JSON.stringify({
+                ...metadata,
+                reviewed: metadata.reviewed ?? prior.created,
+                sectionFigures: figures,
+                illustrationJobId: job.id,
+              }),
+            );
+            advance(job, {}, "Illustrated", completed);
+            break;
+          }
           const target = resolve(dir, "covers", job.article_id + ".webp"),
             temp = target + "." + randomUUID();
           writeFileSync(temp, data.webp, { mode: 0o600 });

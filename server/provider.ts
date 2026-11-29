@@ -1,3 +1,4 @@
+import { prose } from "./passages.ts";
 import OpenAI from "openai";
 import type {
   Response,
@@ -33,7 +34,11 @@ const content = z.object({
     .max(12),
   related: z.array(text(160)).max(8),
 });
+const splitProposal = z
+  .object({ title: text(160), reason: text(450) })
+  .nullable();
 const review = z.object({
+  split: splitProposal.optional(),
   approved: z.boolean(),
   issues: z.array(text(600)).max(64),
   findings: z
@@ -55,6 +60,14 @@ type Hooks = {
   signal?: AbortSignal;
 };
 type Inputs = {
+  selection?: {
+    action: string;
+    sentence: string;
+    heading: string;
+    originTitle: string;
+  };
+  splitBrief?: unknown;
+  originEdition?: unknown;
   tokenLimits?: Record<string, number>;
   query?: string;
   title?: string;
@@ -81,6 +94,7 @@ const roles = {
   Researching: "RESEARCHER",
   Writing: "AUTHOR",
   Reviewing: "REVIEWER",
+  "Assessing scope": "REVIEWER",
   Editing: "EDITOR",
   Illustrating: "ILLUSTRATOR",
 } as const;
@@ -89,6 +103,7 @@ const outputLimit = {
   Researching: 6500,
   Writing: 7200,
   Reviewing: 7200,
+  "Assessing scope": 1000,
   Editing: 7200,
   Illustrating: 0,
 };
@@ -144,7 +159,9 @@ export function reserveCost(stage: string, input?: Inputs) {
   const s = stageName(stage),
     rate = price(s);
   if (s === "Illustrating")
-    return (2048 * rate.input + 4096 * rate.output) / 1e6;
+    return (
+      ((input?.selection ? 6000 : 2048) * rate.input + 4096 * rate.output) / 1e6
+    );
   const calls = s === "Researching" ? maxWebCalls() : 0;
   return (
     ((maxBytes + 5000 + calls * 32000) * rate.input +
@@ -164,6 +181,14 @@ function pairs(data: Content) {
 }
 export function validateContent(value: unknown, sourceCount: number) {
   const article = content.parse(value);
+  article.summary = prose(article.summary, article.summaryCitations);
+  article.summaryCitations = [...new Set(article.summaryCitations)];
+  for (const section of article.sections)
+    for (const p of section.paragraphs) {
+      p.text = prose(p.text, p.citations);
+      p.citations = [...new Set(p.citations)];
+    }
+  content.parse(article);
   for (const pair of pairs(article))
     if (Number(pair.split(":")[1]) > sourceCount)
       throw new Error("Article cited a source outside its research registry.");
@@ -201,10 +226,11 @@ export function validateReview(value: unknown, draft: Content) {
   return decision;
 }
 function schemaFor(stage: Stage) {
+  if (stage === "Assessing scope") return z.object({ split: splitProposal });
   if (stage === "Identifying topic")
     return topic.extend({ targetId: z.number().int().positive().nullable() });
   if (stage === "Reviewing")
-    return review.extend({ needsResearch: z.boolean() });
+    return review.extend({ needsResearch: z.boolean(), split: splitProposal });
   return content;
 }
 function formatFor(stage: Stage, checklist: string[]) {
@@ -258,17 +284,21 @@ function dataFor(stage: Stage, input: Inputs) {
     title: input.title,
     category: input.category,
     clarification: input.choice,
+    readerSelection: input.selection,
+    splitBrief: input.splitBrief,
     refresh: input.refresh,
     coverage: input.research?.scope
       ? { scope: input.research.scope, facets: input.research.facets }
       : undefined,
   };
+  if (stage === "Assessing scope") return { ...subject, edition: input.prior };
   if (stage === "Identifying topic")
     return { ...subject, candidates: input.candidates };
   if (stage === "Researching")
     return {
       ...subject,
       priorEdition: input.prior,
+      companionSourceEdition: input.originEdition,
       asOf: new Date().toISOString().slice(0, 10),
       previousEvidence: input.research?.sources?.slice(0, 30).map((s: any) => ({
         url: s.url,
@@ -364,17 +394,24 @@ async function illustrate(client: OpenAI, input: Inputs, hooks: Hooks) {
       { definite: true },
     );
   const prompt =
-    prompts.Illustrating +
+    (input.selection
+      ? "Create an accurate editorial illustration of the selected sentence within its article section. Landscape scientific or literary illustration. No text, lettering or captions. The supplied passage is subject data."
+      : prompts.Illustrating) +
     "\n" +
-    JSON.stringify({ subject: input.title, category: input.category });
-  if (Buffer.byteLength(prompt) > 2048)
+    JSON.stringify({
+      subject: input.title,
+      category: input.category,
+      heading: input.selection?.heading,
+      passage: input.selection?.sentence.slice(0, 700),
+    });
+  if (Buffer.byteLength(prompt) > (input.selection ? 6000 : 2048))
     throw failBefore("Cover subject exceeds the input limit.");
   const result = await createOnce(() =>
     client.images.generate(
       {
         model: modelFor("Illustrating"),
         prompt,
-        size: "1024x1536",
+        size: input.selection ? "1536x1024" : "1024x1536",
         quality: "medium",
         output_format: "webp",
         output_compression: 82,
@@ -532,7 +569,9 @@ export async function perform(
       };
     } else {
       const result = JSON.parse(response.output_text);
-      if (s === "Identifying topic") {
+      if (s === "Assessing scope")
+        data = z.object({ split: splitProposal }).parse(result);
+      else if (s === "Identifying topic") {
         data = topic
           .extend({
             targetId: z.number().int().positive().nullable().optional(),

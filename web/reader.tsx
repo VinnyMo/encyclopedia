@@ -1,3 +1,5 @@
+import { prose } from "../server/passages";
+import { Passage, SentenceMenu, type Selection } from "./passages";
 import React, { useEffect, useState } from "react";
 import {
   api,
@@ -20,18 +22,23 @@ function sourceHref(s: Source | undefined) {
 function Cites({ numbers, sources }: { numbers: number[]; sources: Source[] }) {
   return (
     <sup className="cite">
-      {numbers.map((n) => (
-        <a
-          key={n}
-          href={sourceHref(sources[n - 1])}
-          title={sources[n - 1]?.title}
-          aria-label={"Source " + n + ", " + sources[n - 1]?.title}
-          target="_blank"
-          rel="noreferrer"
-        >
-          [{n}]
-        </a>
+      [
+      {[...new Set(numbers)].map((n, i) => (
+        <React.Fragment key={n}>
+          {i > 0 ? ", " : null}
+          <a
+            key={n}
+            href={sourceHref(sources[n - 1])}
+            title={sources[n - 1]?.title}
+            aria-label={"Source " + n + ", " + sources[n - 1]?.title}
+            target="_blank"
+            rel="noreferrer"
+          >
+            {n}
+          </a>
+        </React.Fragment>
       ))}
+      ]
     </sup>
   );
 }
@@ -40,8 +47,10 @@ export function Reader({
   revision,
   requestCover,
   requestUpdate,
+  notify,
   search,
 }: {
+  notify: (id: number) => void;
   detail: Detail;
   revision: number | null;
   requestCover: () => Promise<void>;
@@ -52,6 +61,16 @@ export function Reader({
     [busy, setBusy] = useState(false),
     [copied, setCopied] = useState(""),
     [toc, setToc] = useState(() => window.innerWidth >= 1050);
+  const [picked, setPicked] = useState<{
+    selection: Selection;
+    anchor: HTMLElement;
+  } | null>(null);
+  const onPick = revision
+    ? undefined
+    : (selection: Selection, anchor: HTMLElement) =>
+        setPicked({ selection, anchor });
+  const [confirmSplit, setConfirmSplit] = useState(false),
+    [scopeError, setScopeError] = useState("");
   const a = d.article,
     headings = [
       ...d.content.sections.map((s, i) => ({
@@ -125,6 +144,71 @@ export function Reader({
           >
             Update article
           </button>
+          {!revision && d.scope && (!d.scope.assessed || d.scope.proposal) && (
+            <button
+              className="update-article"
+              disabled={busy}
+              onClick={async () => {
+                if (d.scope?.proposal) {
+                  setConfirmSplit(true);
+                  return;
+                }
+                setBusy(true);
+                try {
+                  notify(
+                    (
+                      await api<{ jobId: number }>(
+                        "/articles/" + a.id + "/scope",
+                        { revision: d.revisions[0].id },
+                      )
+                    ).jobId,
+                  );
+                } catch (e) {
+                  setScopeError((e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              {d.scope.proposal ? "Split Topics" : "Review topic scope"}
+            </button>
+          )}
+          {!revision && d.scope?.assessed && !d.scope.proposal && (
+            <small>Scope reviewed · Keep as one volume</small>
+          )}
+          {confirmSplit && d.scope?.proposal && (
+            <div className="confirm">
+              <strong>
+                {a.title} and {d.scope.proposal.title}
+              </strong>
+              <p>{d.scope.proposal.reason}</p>
+              <button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    notify(
+                      (
+                        await api<{ jobId: number }>(
+                          "/articles/" + a.id + "/split",
+                          { revision: d.revisions[0].id },
+                        )
+                      ).jobId,
+                    );
+                    setConfirmSplit(false);
+                  } catch (e) {
+                    setScopeError((e as Error).message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Prepare companion and revise original
+              </button>
+              <button onClick={() => setConfirmSplit(false)}>Cancel</button>
+            </div>
+          )}
+          {scopeError && <p role="alert">{scopeError}</p>}
           {revision && (
             <p className="metadata">
               Historical edition ·{" "}
@@ -133,7 +217,12 @@ export function Reader({
           )}
         </header>
         <p className="lede">
-          {d.content.summary}
+          <Passage
+            text={prose(d.content.summary, d.content.summaryCitations)}
+            section={-1}
+            paragraph={0}
+            onPick={onPick}
+          />
           <Cites numbers={d.content.summaryCitations} sources={d.sources} />
         </p>
         {d.figure && (
@@ -165,10 +254,31 @@ export function Reader({
             <h2>{section.heading}</h2>
             {section.paragraphs.map((p, j) => (
               <p key={j}>
-                {p.text}
+                <Passage
+                  text={prose(p.text, p.citations)}
+                  section={i}
+                  paragraph={j}
+                  onPick={onPick}
+                />
                 <Cites numbers={p.citations} sources={d.sources} />
               </p>
             ))}
+            {d.sectionFigures
+              ?.filter((f) => f.heading === section.heading)
+              .slice(0, 1)
+              .map((f) => (
+                <figure className="article-figure" key={f.file}>
+                  <img
+                    loading="lazy"
+                    src={"/api/figures/" + f.file}
+                    alt={f.caption}
+                  />
+                  <figcaption>
+                    {f.caption}
+                    <small>AI-generated illustration</small>
+                  </figcaption>
+                </figure>
+              ))}
           </section>
         ))}
         <section className="references" id="references">
@@ -260,6 +370,24 @@ export function Reader({
           </details>
         </footer>
       </article>
+      {picked && (
+        <SentenceMenu
+          {...picked}
+          close={() => setPicked(null)}
+          submit={async (action, question) => {
+            const result = await api<{ jobId: number }>(
+              "/articles/" + a.id + "/sentence",
+              {
+                ...picked.selection,
+                revision: d.revisions[0].id,
+                action,
+                question,
+              },
+            );
+            notify(result.jobId);
+          }}
+        />
+      )}
       <aside className="plate">
         <Cover article={a} />
         <div>

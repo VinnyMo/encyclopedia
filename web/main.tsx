@@ -50,6 +50,24 @@ function App() {
     [page, setPage] = useState(1),
     [refresh, setRefresh] = useState(0);
   const [job, setJob] = useState(Number(params.get("job")) || null);
+  const [notices, setNotices] = useState<number[]>(() => {
+    try {
+      const list = JSON.parse(
+        localStorage.getItem("editorial-notices") || "[]",
+      );
+      return Array.isArray(list) ? list.filter(Number.isSafeInteger) : [];
+    } catch {
+      return [];
+    }
+  });
+  function notice(id: number, remove = false) {
+    setNotices((prev) => {
+      const next = prev.filter((n) => n !== id);
+      if (!remove) next.push(id);
+      localStorage.setItem("editorial-notices", JSON.stringify(next));
+      return next;
+    });
+  }
   const reload = useCallback(() => setRefresh((n) => n + 1), []);
   useEffect(() => {
     api<{ authenticated: boolean }>("/session")
@@ -72,17 +90,23 @@ function App() {
       try {
         if (onLibrary) {
           const d = await api<Library>(
-            "/library?page=" + page,
+            "/library?page=" + page + "&job=" + (job ?? 0),
             undefined,
             abort.signal,
           );
           const selected = d.jobs.find((j) => j.id === job);
           if (
-            selected?.kind === "article" &&
+            (selected?.kind === "article" ||
+              selected?.kind === "figure" ||
+              selected?.kind === "scope") &&
             selected.status === "completed" &&
             selected.article_id
           ) {
-            location.replace("/articles/" + selected.article_id);
+            location.replace(
+              selected.followupId
+                ? "/?job=" + selected.followupId
+                : "/articles/" + selected.article_id,
+            );
             return;
           }
           if (
@@ -180,6 +204,7 @@ function App() {
   async function logout() {
     try {
       await api("/logout", {});
+      localStorage.removeItem("editorial-notices");
       location.replace("/");
     } catch (e) {
       setErr(message(e));
@@ -187,20 +212,19 @@ function App() {
   }
   const jobs = (data?.jobs ?? []).filter(
     (j) =>
-      j.id === job ||
-      ![
-        "completed",
-        "succeeded",
-        "done",
-        "complete",
-        "published",
-        "cancelled",
-        "canceled",
-      ].includes(j.status),
+      j.status !== "cancelled" &&
+      (j.id === job ||
+        ![
+          "completed",
+          "succeeded",
+          "done",
+          "complete",
+          "published",
+          "cancelled",
+          "canceled",
+        ].includes(j.status)),
   );
-  const cancelled = (data?.jobs ?? []).filter(
-    (j) => j.status === "cancelled" && j.id !== job,
-  );
+  const cancelled = (data?.jobs ?? []).filter((j) => j.status === "cancelled");
   const populated = !!(data?.total || jobs.length || cancelled.length);
   const scope = auth && !onLibrary;
   return (
@@ -238,6 +262,26 @@ function App() {
             ×
           </button>
         </div>
+      )}
+      {auth && notices.length > 0 && (
+        <aside
+          className="task-toasts"
+          aria-label="Editorial notifications"
+          aria-live="polite"
+        >
+          {notices.map((id) => (
+            <div key={id}>
+              <span>Editorial task #{id}</span>
+              <a href={"/?job=" + id}>View library progress</a>
+              <button
+                aria-label={"Dismiss task " + id}
+                onClick={() => notice(id, true)}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </aside>
       )}
       <div id="main" tabIndex={-1}>
         {auth === null ? (
@@ -277,6 +321,7 @@ function App() {
           detail ? (
             <main>
               <Reader
+                notify={notice}
                 detail={detail}
                 revision={rev}
                 search={search}
@@ -299,6 +344,11 @@ function App() {
             {!!cancelled.length && (
               <details className="stopped">
                 <summary>Cancelled jobs ({cancelled.length})</summary>
+                <button
+                  onClick={() => void action("/jobs/clear-cancelled", {})}
+                >
+                  Clear cancelled jobs
+                </button>
                 <Work jobs={cancelled} act={action} />
               </details>
             )}

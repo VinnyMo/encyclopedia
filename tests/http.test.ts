@@ -132,6 +132,179 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
       ).json(),
       { articleId: 1 },
     );
+    const { tick } = await import("../server/queue.ts");
+    const { fixture } = await import("./fixture.ts");
+    const rev = article.revisions[0].id;
+    const select = {
+      revision: rev,
+      section: 0,
+      paragraph: 0,
+      index: 0,
+      sentence: article.content.sections[0].paragraphs[0].text,
+    };
+    const endpoint = "articles/1/sentence";
+    assert.equal(
+      (await post(endpoint, { ...select, action: "reconsider" })).status,
+      400,
+    );
+    assert.equal(
+      (
+        await post(endpoint, {
+          ...select,
+          sentence: "invented",
+          action: "ask",
+          question: "What?",
+        })
+      ).status,
+      409,
+    );
+    const ask = await (
+      await post(endpoint, {
+        ...select,
+        action: "ask",
+        question: "What about other systems?",
+      })
+    ).json();
+    const askJob = one("SELECT * FROM jobs WHERE id=?", ask.jobId)!;
+    assert.equal(askJob.article_id, null);
+    assert.equal(JSON.parse(askJob.state).selection.originId, 1);
+    await post("jobs/" + ask.jobId + "/cancel", {});
+    await post("jobs/clear-cancelled", {});
+    assert.ok(
+      !(await (await get("library")).json()).jobs.some(
+        (j: any) => j.id === ask.jobId,
+      ),
+    );
+    assert.equal(
+      one("SELECT status FROM jobs WHERE id=?", ask.jobId)!.status,
+      "cancelled",
+    );
+    for (let n = 0; n < 2; n++) {
+      const latest = await (await get("articles/1")).json();
+      const body = {
+        ...select,
+        revision: latest.revisions[0].id,
+        action: "visualize",
+      };
+      const job = await (await post(endpoint, body)).json();
+      assert.ok(job.jobId);
+      assert.deepEqual(await (await post(endpoint, body)).json(), job);
+      await tick(fixture);
+      const edition = await (await get("articles/1")).json();
+      assert.equal(edition.sectionFigures.length, 1);
+      assert.equal(edition.reviewed, article.reviewed);
+      assert.equal(
+        (await get("figures/" + edition.sectionFigures[0].file)).headers.get(
+          "content-type",
+        ),
+        "image/webp",
+      );
+    }
+    assert.equal(
+      (await post(endpoint, { ...select, action: "expand" })).status,
+      409,
+    );
+    assert.equal(
+      (await (await get("articles/1?revision=" + rev)).json()).sectionFigures
+        .length,
+      0,
+    );
+    const edition = (await (await get("articles/1")).json()).revisions[0].id;
+    const scopeRoute = "articles/1/scope",
+      splitRoute = "articles/1/split";
+    assert.equal((await post(splitRoute, { revision: edition })).status, 409);
+    assert.ok(
+      (await (await post(scopeRoute, { revision: edition })).json()).jobId,
+    );
+    await tick({
+      ...fixture,
+      perform: async () => ({
+        data: {
+          split: { title: "Companion example", reason: "Distinct subject" },
+        },
+        usage: { cost: 0.001 },
+      }),
+    });
+    assert.equal(
+      (await (await get("articles/1")).json()).scope.proposal.title,
+      "Companion example",
+    );
+    const splitJob = await (
+      await post(splitRoute, { revision: edition })
+    ).json();
+    assert.deepEqual(
+      await (await post(splitRoute, { revision: edition })).json(),
+      splitJob,
+    );
+    for (let i = 0; i < 25 && (await tick(fixture)); i++) {}
+    assert.equal(
+      one("SELECT status FROM jobs WHERE id=?", splitJob.jobId)!.status,
+      "completed",
+    );
+    const original = await (await get("articles/1")).json();
+    assert.ok(
+      original.related.some(
+        (v: any) => v.id === 2 && v.title === "Companion example",
+      ),
+    );
+    assert.ok(
+      (await (await get("articles/2")).json()).related.some(
+        (v: any) => v.id === 1,
+      ),
+    );
+    // The targeted revision keeps the other passages and requires fresh evidence.
+    const expand = await (
+      await post(endpoint, {
+        ...select,
+        revision: original.revisions[0].id,
+        action: "expand",
+      })
+    ).json();
+    const richer = " A second, independently supported example.";
+    const targeted = {
+      ...fixture,
+      perform: async (stage: string, input: any, hooks: any) => {
+        const result = await fixture.perform(stage, input, hooks);
+        if (stage === "Researching")
+          result.data.sources[0].url = "https://example.org/additional";
+        if (stage === "Editing" && input.selection.action === "expand") {
+          result.data.sections = [
+            {
+              heading: "Example",
+              paragraphs: [
+                { text: select.sentence + richer, citations: [1, 2] },
+              ],
+            },
+          ];
+        }
+        if (stage === "Editing" && input.selection.action === "reconsider")
+          result.data.summary = "A revised introduction.";
+        return result;
+      },
+    };
+    for (let i = 0; i < 12 && (await tick(targeted)); i++) {}
+    assert.equal(
+      one("SELECT status FROM jobs WHERE id=?", expand.jobId)!.status,
+      "completed",
+    );
+    const expanded = await (await get("articles/1")).json();
+    assert.ok(expanded.content.sections[0].paragraphs[0].text.includes(richer));
+    assert.equal(expanded.content.summary, original.content.summary);
+    const reconsider = await (
+      await post(endpoint, {
+        revision: expanded.revisions[0].id,
+        section: -1,
+        paragraph: 0,
+        index: 0,
+        sentence: expanded.content.summary,
+        action: "reconsider",
+      })
+    ).json();
+    assert.ok(reconsider.jobId);
+    for (let i = 0; i < 12 && (await tick(targeted)); i++) {}
+    const reconsidered = await (await get("articles/1")).json();
+    assert.equal(reconsidered.content.summary, "A revised introduction.");
+    assert.deepEqual(reconsidered.content.sections, expanded.content.sections);
     const refresh = await (await post("articles/1/update", {})).json();
     assert.ok(refresh.jobId);
     assert.deepEqual(

@@ -28,7 +28,10 @@ export function EditorialProgress({ job }: { job: Job }) {
     Reviewing: "Reviewing claims and citations",
     Editing: "Revising the draft",
     Publishing: "Preparing the published edition",
-    Illustrating: "Illustrating the cover",
+    Illustrating:
+      job.kind === "figure"
+        ? "Illustrating the selected passage"
+        : "Illustrating the cover",
   };
   const description = activeLabel[job.stage] ?? job.stage;
   const elapsed = Math.max(

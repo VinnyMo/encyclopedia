@@ -1150,3 +1150,60 @@ th:first-child {
   font-size: 0.77rem;
   color: var(--quiet);
 }
+
+.sentence.armed,
+.sentence:focus-visible {
+  text-decoration: underline;
+  text-decoration-color: var(--accent, currentColor);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+.sentence-menu,
+.task-toasts > div {
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  padding: 1rem;
+  box-shadow: 0 6px 20px #0003;
+}
+.sentence-menu {
+  position: fixed;
+  margin: 0;
+  border-radius: 0.4rem 1rem 1rem;
+  width: min(22rem, calc(100vw - 1rem));
+  max-height: 80vh;
+}
+.sentence-menu::backdrop {
+  background: transparent;
+}
+.sentence-menu form,
+.task-toasts > div {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.sentence-menu form {
+  margin-top: 0.7rem;
+}
+.sentence-menu input {
+  min-width: 0;
+  flex: 1;
+  background: transparent;
+  color: inherit;
+  padding: 0.45rem;
+  border: 1px solid var(--line);
+}
+.task-toasts {
+  position: fixed;
+  z-index: 8;
+  bottom: 1rem;
+  right: 1rem;
+  max-width: calc(100vw - 2rem);
+  max-height: 35vh;
+  overflow: auto;
+  font-size: 0.85rem;
+}
+.task-toasts a {
+  text-decoration: underline;
+}

@@ -20,6 +20,7 @@ export type Job = {
   choices: string[];
   kind: string;
   updated: string;
+  followupId?: number;
   typicalMs?: number;
   sources: number;
   hasDraft: boolean;
@@ -41,6 +42,11 @@ export type Source = {
 };
 export type Detail = {
   article: Article;
+  scope?: {
+    assessed: boolean;
+    proposal: { title: string; reason: string } | null;
+  };
+  sectionFigures?: { heading: string; file: string; caption: string }[];
   figure?: import("../server/figures").Figure | null;
   content: {
     summary: string;
