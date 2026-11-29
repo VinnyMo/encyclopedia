@@ -1,3 +1,4 @@
+import type { Figure } from "./figures.ts";
 import { budgetFor } from "./budget.ts";
 import { writeFileSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
@@ -16,6 +17,7 @@ import {
 } from "./db.ts";
 type Row = Record<string, any>;
 export interface Provider {
+  acquireFigure?: (title: string, dir: string) => Promise<Figure | null>;
   perform: (
     stage: string,
     input: any,
@@ -107,7 +109,7 @@ function resolveSubject(job: Row, state: Row, result: Row) {
     "Researching",
   );
 }
-function publish(job: Row, state: Row) {
+function publish(job: Row, state: Row, figure: Figure | null) {
   if (
     !state.review?.approved ||
     !state.draft ||
@@ -145,6 +147,7 @@ function publish(job: Row, state: Row) {
     JSON.stringify({
       query: job.query,
       review: state.review,
+      figure,
       annotations: research.annotations ?? [],
       consulted: research.consulted ?? [],
       calls,
@@ -314,7 +317,30 @@ export async function tick(provider: Provider) {
   try {
     const state = JSON.parse(job.state);
     if (job.stage === "Publishing") {
-      transaction(() => publish(job, state));
+      // Artwork is optional; never hold a DB write lock during network I/O.
+      const previous = one(
+        "SELECT json_extract(metadata,'$.figure') AS figure FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+        job.article_id,
+      );
+      const acquired = await provider
+        .acquireFigure?.(state.title, dir)
+        .catch(() => null);
+      const figure =
+        acquired ?? (previous?.figure ? JSON.parse(previous.figure) : null);
+      transaction(() => {
+        if (
+          one("SELECT status FROM jobs WHERE id=?", job.id)?.status ===
+          "cancelling"
+        ) {
+          run(
+            "UPDATE jobs SET status='cancelled',updated=? WHERE id=?",
+            now(),
+            job.id,
+          );
+          return;
+        }
+        publish(job, state, figure);
+      });
       return true;
     }
     const pending = one(
@@ -378,7 +404,15 @@ export async function tick(provider: Provider) {
           resolveSubject(job, state, data);
           break;
         case "Researching": {
-          if (!data.sources.length && data.researchHint) {
+          if (
+            !data.sources.length &&
+            data.researchHint &&
+            !(
+              state.breadthPasses &&
+              !state.draft &&
+              state.research?.sources.length
+            )
+          ) {
             advance(
               job,
               { ...state, researchHint: data.researchHint },
@@ -404,9 +438,35 @@ export async function tick(provider: Provider) {
               source,
             ]),
           );
-          for (const source of data.sources) sources.set(source.url, source);
+          for (const source of data.sources) {
+            const previous = earlier?.sources.find(
+              (s: Row) => s.url === source.url,
+            );
+            if (!previous?.evidence || !source.evidence) {
+              sources.set(source.url, source);
+              continue;
+            }
+            // New leads can add material to a previously used URL. Preserve
+            // earlier verified anchors and their attribution.
+            const evidence = new Map<string, Row>(
+              previous.evidence.map((e: Row) => [e.quote, e]),
+            );
+            for (const item of source.evidence) evidence.set(item.quote, item);
+            sources.set(source.url, {
+              ...source,
+              evidence: [...evidence.values()].slice(-5),
+              annotations: [
+                ...(previous.annotations ?? []),
+                ...(source.annotations ?? []),
+              ],
+            });
+          }
           const research = {
             ...data,
+            scope: earlier?.scope ?? data.scope,
+            facets: earlier?.facets?.length
+              ? earlier.facets
+              : (data.facets ?? []),
             sources: [...sources.values()],
             annotations: [
               ...(earlier?.annotations ?? []),
@@ -419,6 +479,54 @@ export async function tick(provider: Provider) {
               ]),
             ],
           };
+          // Budgeted, complementary searches before drafting broad subjects.
+          // A scarce or repeatedly inaccessible literature can still progress
+          // to writing after two targeted follow-ups.
+          if (
+            !state.draft &&
+            research.scope === "overview" &&
+            (state.breadthPasses ?? 0) < 2
+          ) {
+            const hosts = new Set(
+              research.sources
+                .map((s: Row) => s.domain?.toLowerCase().replace(/^www\./, ""))
+                .filter(Boolean),
+            );
+            const supportedFacets = new Set(
+              research.sources.flatMap((s: Row) =>
+                (s.evidence ?? []).map((e: Row) => e.facet),
+              ),
+            );
+            const missing = research.facets.filter(
+              (f: string) => !supportedFacets.has(f),
+            );
+            if (
+              research.sources.length < 5 ||
+              hosts.size < 3 ||
+              missing.length
+            ) {
+              const researchHint = [
+                "Locate new specialist material. Begin with a different publisher and use the prior source list to avoid duplicate pages.",
+                missing.length
+                  ? "Prioritize these unverified facets: " + missing.join("; ")
+                  : "Find worked examples, measurements or historical evidence that explain the topic.",
+                state.breadthPasses
+                  ? "Try research archives, mission or project results, university collections and accessible original papers."
+                  : "Seek authoritative sources from different institutions.",
+              ].join(" ");
+              advance(
+                job,
+                {
+                  ...state,
+                  research,
+                  breadthPasses: (state.breadthPasses ?? 0) + 1,
+                  researchHint,
+                },
+                "Researching",
+              );
+              break;
+            }
+          }
           advance(
             job,
             { ...state, research },
@@ -431,6 +539,27 @@ export async function tick(provider: Provider) {
           advance(job, { ...state, draft: data }, "Reviewing");
           break;
         case "Reviewing": {
+          // Count sources supporting prose, rather than URLs merely listed
+          // in the bibliography. All added claims still undergo a fresh review.
+          if (
+            data.approved &&
+            state.research?.scope === "overview" &&
+            state.research.sources.length >= 4
+          ) {
+            const sourceIds = new Set<number>([
+              ...state.draft.summaryCitations,
+              ...state.draft.sections.flatMap((s: Row) =>
+                s.paragraphs.flatMap((p: Row) => p.citations),
+              ),
+            ]);
+            if (sourceIds.size < 4) {
+              data.approved = false;
+              data.needsResearch = false;
+              data.issues = [
+                "The overview relies on fewer than four of the available verified sources. Develop the underrepresented facets with substantive, supported detail from additional relevant sources and cite each beside the claim it supports.",
+              ];
+            }
+          }
           advance(
             job,
             { ...state, review: data, corrections: !data.approved },

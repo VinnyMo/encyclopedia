@@ -148,10 +148,13 @@ function App() {
       setErr(message(e));
     }
   }
-  async function requestArticleJob(action: "cover" | "update") {
+  async function requestArticleJob(
+    action: "cover" | "update",
+    id: number | string | undefined = articleId,
+  ) {
     try {
       const r = await api<{ jobId: number }>(
-        "/articles/" + articleId + "/" + action,
+        "/articles/" + id + "/" + action,
         {},
       );
       location.assign("/?job=" + r.jobId);
@@ -292,7 +295,7 @@ function App() {
               <h1>Encyclopedia</h1>
               <Search onSearch={search} />
             </div>
-            {!!jobs.length && <Work jobs={jobs} act={action} />}
+            {!!jobs.length && <Work jobs={jobs} focus={job} act={action} />}
             {!!cancelled.length && (
               <details className="stopped">
                 <summary>Cancelled jobs ({cancelled.length})</summary>
@@ -301,6 +304,7 @@ function App() {
             )}
             {!!data?.total && (
               <Shelf
+                update={(id) => requestArticleJob("update", id)}
                 articles={data.articles}
                 total={data.total}
                 page={page}

@@ -66,6 +66,12 @@ export function Reader({
         !existing.has(t.toLocaleLowerCase()) &&
         t.toLowerCase() !== a.title.toLowerCase(),
     );
+  const cited = new Set([
+    ...d.content.summaryCitations,
+    ...d.content.sections.flatMap((section) =>
+      section.paragraphs.flatMap((p) => p.citations),
+    ),
+  ]);
   async function copy() {
     try {
       await navigator.clipboard.writeText(location.href);
@@ -104,6 +110,21 @@ export function Reader({
           <p className="metadata">
             Created {date(a.created)} · Reviewed {date(d.reviewed)}
           </p>
+          <button
+            className="update-article"
+            disabled={busy}
+            title="Research current sources and prepare an updated edition"
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await requestUpdate();
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Update article
+          </button>
           {revision && (
             <p className="metadata">
               Historical edition ·{" "}
@@ -115,6 +136,30 @@ export function Reader({
           {d.content.summary}
           <Cites numbers={d.content.summaryCitations} sources={d.sources} />
         </p>
+        {d.figure && (
+          <figure className="article-figure">
+            <img
+              src={"/api/figures/" + d.figure.file}
+              alt={d.figure.title}
+              width={d.figure.width}
+              height={d.figure.height}
+              loading="lazy"
+            />
+            <figcaption>
+              {d.figure.caption || d.figure.title}
+              <small>
+                {d.figure.attribution} ·{" "}
+                <a href={d.figure.sourceUrl} target="_blank" rel="noreferrer">
+                  Wikimedia Commons
+                </a>{" "}
+                ·{" "}
+                <a href={d.figure.licenseUrl} target="_blank" rel="noreferrer">
+                  {d.figure.license}
+                </a>
+              </small>
+            </figcaption>
+          </figure>
+        )}
         {d.content.sections.map((section, i) => (
           <section key={i} id={"section-" + i}>
             <h2>{section.heading}</h2>
@@ -128,19 +173,27 @@ export function Reader({
         ))}
         <section className="references" id="references">
           <h2>References</h2>
+          <small>
+            {cited.size} cited {cited.size === 1 ? "source" : "sources"}
+          </small>
           <ol>
-            {d.sources.map((s, i) => (
-              <li key={i}>
-                <a href={sourceHref(s)} target="_blank" rel="noreferrer">
-                  {s.title}
-                </a>
-                <small>
-                  {s.domain} ·{" "}
-                  {s.published ? "Published " + date(s.published) + " · " : ""}
-                  Retrieved {date(s.retrieved)}
-                </small>
-              </li>
-            ))}
+            {d.sources.map(
+              (s, i) =>
+                cited.has(i + 1) && (
+                  <li key={i} value={i + 1}>
+                    <a href={sourceHref(s)} target="_blank" rel="noreferrer">
+                      {s.title}
+                    </a>
+                    <small>
+                      {s.domain} ·{" "}
+                      {s.published
+                        ? "Published " + date(s.published) + " · "
+                        : ""}
+                      Retrieved {date(s.retrieved)}
+                    </small>
+                  </li>
+                ),
+            )}
           </ol>
         </section>
         {!!(d.related.length || missing.length) && (
@@ -211,20 +264,7 @@ export function Reader({
         <Cover article={a} />
         <div>
           <small>Library copy · {volume(a.id)}</small>
-          <button
-            disabled={busy}
-            title="Research current sources and prepare an updated edition"
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await requestUpdate();
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            Update
-          </button>
+
           <button onClick={() => void copy()}>
             {copied || "Copy article link"}
           </button>

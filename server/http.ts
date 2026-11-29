@@ -70,6 +70,8 @@ const mime: Record<string, string> = {
   ".js": "text/javascript",
   ".woff2": "font/woff2",
   ".woff": "font/woff",
+  ".jpg": "image/jpeg",
+  ".png": "image/png",
   ".webp": "image/webp",
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
@@ -88,17 +90,50 @@ async function file(res: ServerResponse, path: string) {
   }
 }
 function jobView(j: Record<string, any>) {
-  const { choices = [], review } = JSON.parse(j.state);
+  const {
+    choices = [],
+    review,
+    research,
+    draft,
+    breadthPasses,
+  } = JSON.parse(j.state);
   const stages = all(
-    "SELECT stage,'completed' AS status FROM stages WHERE job_id=? ORDER BY id",
+    "SELECT stage,count(*) AS count FROM stages WHERE job_id=? GROUP BY stage",
     j.id,
   );
   const uncertain = !!one(
     "SELECT 1 FROM calls WHERE job_id=? AND status='uncertain' LIMIT 1",
     j.id,
   );
+  let typicalMs: number | undefined;
+  if (j.status === "running") {
+    const sample = all(
+      `SELECT job_id,duration FROM calls WHERE stage=? AND job_id<>?
+      AND status='settled' AND duration>0 AND output>0
+      AND model=(SELECT model FROM calls WHERE job_id=? AND stage=? AND status='open' ORDER BY id DESC LIMIT 1)
+      ORDER BY id DESC LIMIT 24`,
+      j.stage,
+      j.id,
+      j.id,
+      j.stage,
+    );
+    if (new Set(sample.map((row) => row.job_id)).size >= 3) {
+      const times = sample
+        .map((row) => Number(row.duration))
+        .sort((a, b) => a - b);
+      typicalMs =
+        (times[Math.floor(times.length / 2)] +
+          times[Math.floor((times.length - 1) / 2)]) /
+        2;
+    }
+  }
   return {
     uncertain,
+    typicalMs,
+    updated: j.updated,
+    sources: research?.sources?.length ?? 0,
+    hasDraft: !!draft,
+    broadening: Boolean(breadthPasses && !draft),
     budget: j.status === "budget" ? budgetFor(j) : undefined,
     issues:
       j.stage === "Editing" && j.status === "failed"
@@ -309,6 +344,10 @@ async function route(req: IncomingMessage, res: ServerResponse) {
         "SELECT coalesce(sum(reserved),0) n FROM calls WHERE status!='settled'",
       )!.n,
     });
+  const figureFile = path.match(
+    /^\/api\/figures\/([a-f0-9]{64}\.(?:jpg|png))$/,
+  );
+  if (figureFile) return file(res, resolve(dir, "figures", figureFile[1]));
   const match = path.match(/^\/api\/(articles|covers)\/(\d+)$/);
   if (match) {
     const a = one("SELECT * FROM articles WHERE id=?", match[2]);
@@ -340,6 +379,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       content,
       sources: JSON.parse(r.sources),
       reviewed: r.created,
+      figure: JSON.parse(r.metadata).figure ?? null,
       related,
       revisions,
     });

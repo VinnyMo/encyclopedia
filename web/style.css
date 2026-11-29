@@ -1045,3 +1045,108 @@ th:first-child {
   margin-block: 12px;
   color: var(--fg);
 }
+.job-picker {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  color: var(--quiet);
+  font-size: 0.84rem;
+  margin-bottom: 0.6rem;
+}
+.job-picker select {
+  max-width: 75%;
+  font: inherit;
+  background: var(--bg);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  padding: 0.35rem;
+}
+.milestones {
+  list-style: none;
+  display: flex;
+  gap: 0.35rem;
+  padding: 0;
+  margin: 1.25rem 0 0.85rem;
+}
+.milestones li {
+  flex: 1;
+  border-top: 3px solid var(--line);
+  padding-top: 0.4rem;
+  color: var(--quiet);
+  font-size: 0.76rem;
+}
+.milestones .reached {
+  border-color: var(--brass);
+  color: var(--fg);
+}
+.milestones .current {
+  border-top: 3px dashed var(--brass);
+  color: var(--fg);
+  font-weight: 600;
+}
+.current-work {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem 1rem;
+  flex-wrap: wrap;
+}
+.current-work strong {
+  color: var(--fg);
+  font-weight: 500;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.update-article {
+  color: var(--fg);
+  border: 1px solid var(--brass);
+  padding: 0.32rem 0.85rem;
+  border-radius: 3px;
+  margin: 0.55rem 0 1rem;
+  font-size: 0.86rem;
+  font-family: var(--sans);
+}
+.update-article:hover {
+  background: var(--raised);
+}
+.book-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1.2rem;
+}
+.book-actions button {
+  color: var(--brass);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.article-figure {
+  margin: 1.75rem 0 2rem;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.75rem;
+}
+.article-figure img {
+  display: block;
+  width: 100%;
+  max-height: 30rem;
+  height: auto;
+  object-fit: contain;
+  background: var(--paper);
+}
+.article-figure figcaption {
+  padding-top: 0.5rem;
+  font: 0.94rem/1.45 var(--sans);
+}
+.article-figure small {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.77rem;
+  color: var(--quiet);
+}

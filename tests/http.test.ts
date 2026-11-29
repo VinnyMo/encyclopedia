@@ -102,6 +102,22 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
     );
     const article = await (await get("articles/1")).json();
     assert.equal(article.sources.length, 1);
+    assert.equal(article.figure.caption, "Demonstration figure");
+    const figurePath = "figures/" + article.figure.file;
+    assert.equal(
+      (await get(figurePath)).headers.get("content-type"),
+      "image/png",
+    );
+    assert.equal((await fetch(origin + "/api/" + figurePath)).status, 401);
+    const progress = library.jobs.find((item: any) => item.id === j.jobId);
+    assert.equal(
+      progress.stages.filter((s: any) => s.stage === "Reviewing").length,
+      1,
+    );
+    assert.equal(
+      progress.stages.find((s: any) => s.stage === "Reviewing").count,
+      2,
+    );
     assert.equal(
       (await get("covers/1")).headers.get("content-type"),
       "image/webp",
@@ -126,6 +142,26 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
       one("SELECT stage FROM jobs WHERE id=?", refresh.jobId)!.stage,
       "Researching",
     );
+    // A typical duration needs comparable observations from independent jobs.
+    run("UPDATE jobs SET status='running' WHERE id=?", refresh.jobId);
+    run(
+      "INSERT INTO calls(job_id,stage,model,created,status,reserved) VALUES(?,'Researching','timing-fixture',datetime('now'),'open',0)",
+      refresh.jobId,
+    );
+    for (const duration of [1000, 9000, 3000]) {
+      const past = run(
+        "INSERT INTO jobs(kind,query,term,stage,status,created,updated) VALUES('article','fixture','fixture','Published','completed',datetime('now'),datetime('now'))",
+      ).lastInsertRowid;
+      run(
+        "INSERT INTO calls(job_id,stage,model,created,status,reserved,output,duration) VALUES(?,'Researching','timing-fixture',datetime('now'),'settled',0,1,?)",
+        past,
+        duration,
+      );
+      const activity = (await (await get("library")).json()).jobs.find(
+        (item: any) => item.id === refresh.jobId,
+      );
+      assert.equal(activity.typicalMs, duration === 3000 ? 3000 : undefined);
+    }
     run("UPDATE jobs SET status='budget' WHERE id=?", refresh.jobId);
     assert.equal(
       (await post("jobs/" + refresh.jobId + "/fund", { allowance: 3 }, "bad"))

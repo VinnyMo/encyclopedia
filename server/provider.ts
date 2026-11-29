@@ -258,6 +258,10 @@ function dataFor(stage: Stage, input: Inputs) {
     title: input.title,
     category: input.category,
     clarification: input.choice,
+    refresh: input.refresh,
+    coverage: input.research?.scope
+      ? { scope: input.research.scope, facets: input.research.facets }
+      : undefined,
   };
   if (stage === "Identifying topic")
     return { ...subject, candidates: input.candidates };
@@ -265,8 +269,16 @@ function dataFor(stage: Stage, input: Inputs) {
     return {
       ...subject,
       priorEdition: input.prior,
-      refresh: input.refresh,
       asOf: new Date().toISOString().slice(0, 10),
+      previousEvidence: input.research?.sources?.slice(0, 30).map((s: any) => ({
+        url: s.url,
+        title: s.title,
+        facets: [
+          ...new Set(
+            (s.evidence ?? []).map((e: any) => e.facet).filter(Boolean),
+          ),
+        ],
+      })),
       researchGaps: [
         ...(input.review?.issues ?? []),
         ...(input.researchHint ? [input.researchHint] : []),
@@ -504,9 +516,20 @@ export async function perform(
         throw new Error(
           "The research response contained no hosted web search.",
         );
-      data = await groundResearch(
+      const brief = await groundResearch(
         response.output as Parameters<typeof groundResearch>[0],
       );
+      // The exact-topic update path bypasses the librarian. Handle older
+      // research responses lacking a scope header as well.
+      data = {
+        ...brief,
+        scope:
+          brief.scope ??
+          (input.query?.trim().toLowerCase() ===
+          input.title?.trim().toLowerCase()
+            ? "overview"
+            : "focused"),
+      };
     } else {
       const result = JSON.parse(response.output_text);
       if (s === "Identifying topic") {

@@ -1,6 +1,6 @@
 # Private backups and restoration
 
-The library database contains the owner password hash, active sessions, questions, sources, editorial work, usage reservations and persistent jobs. A complete data backup includes the entire state directory, including SQLite WAL files and every generated cover. Treat every copy as private. Git contains the software only.
+The library database contains the owner password hash, active sessions, questions, sources, editorial work, usage reservations and persistent jobs. A complete data backup includes the entire state directory, including SQLite WAL files and every generated cover and the cached article figures. Treat every copy as private. Git contains the software only.
 
 Create a consistent snapshot during a quiet generation window.
 

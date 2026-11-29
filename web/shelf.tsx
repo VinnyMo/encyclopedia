@@ -1,3 +1,4 @@
+import { EditorialProgress } from "./progress";
 import React, { useEffect, useRef, useState, type CSSProperties } from "react";
 import { date, formatStage, volume, type Article, type Job } from "./api";
 const cloth = [
@@ -66,7 +67,9 @@ export function Shelf({
   page,
   pages,
   changePage,
+  update,
 }: {
+  update: (id: number) => Promise<void>;
   articles: Article[];
   total: number;
   page: number;
@@ -201,12 +204,17 @@ export function Shelf({
                         {current.summary && <p>{current.summary}</p>}
                       </div>
                       {current.published ? (
-                        <a
-                          className="read-link"
-                          href={"/articles/" + current.id}
-                        >
-                          Read article <span aria-hidden="true">→</span>
-                        </a>
+                        <div className="book-actions">
+                          <a
+                            className="read-link"
+                            href={"/articles/" + current.id}
+                          >
+                            Read article <span aria-hidden="true">→</span>
+                          </a>
+                          <button onClick={() => void update(current.id)}>
+                            Update article
+                          </button>
+                        </div>
                       ) : (
                         <small>In preparation</small>
                       )}
@@ -236,9 +244,11 @@ export function Shelf({
 }
 export function Work({
   jobs,
+  focus,
   act,
 }: {
   jobs: Job[];
+  focus?: number | null;
   act: (path: string, body: unknown) => Promise<void>;
 }) {
   const [busy, setBusy] = useState<number | null>(null);
@@ -250,122 +260,123 @@ export function Work({
       setBusy(null);
     }
   }
+  const [choice, setChoice] = useState<number | null>(null);
+  useEffect(() => setChoice(null), [focus]);
+  const selected =
+    jobs.find((j) => j.id === choice) ??
+    jobs.find((j) => j.id === focus) ??
+    jobs.find((j) => j.kind === "article" && j.status === "running") ??
+    jobs[0];
+  if (!selected) return null;
+  const j = selected;
+  const failed = ["failed", "uncertain", "held", "blocked"].includes(j.status),
+    uncertain = j.uncertain || /outcome unknown/i.test(j.error ?? ""),
+    done = ["completed", "complete", "done", "published", "succeeded"].includes(
+      j.status,
+    );
   return (
     <section className="work" aria-label="Editorial activity">
-      {jobs.map((j) => {
-        const failed = ["failed", "uncertain", "held", "blocked"].includes(
-            j.status,
-          ),
-          uncertain = j.uncertain || /outcome unknown/i.test(j.error ?? ""),
-          done = [
-            "completed",
-            "complete",
-            "done",
-            "published",
-            "succeeded",
-          ].includes(j.status);
-        return (
-          <div className="job" key={j.id}>
-            <div className="job-header">
-              <div>
-                <small>
-                  {j.kind === "cover" ? "Cover studio" : "Editorial desk"}
-                </small>
-                <h3>{j.query}</h3>
-              </div>
-              <span className="job-state" role="status">
-                {j.status === "budget"
-                  ? "Awaiting budget approval"
-                  : formatStage(j.status)}
-                {!done && j.stage ? " · " + formatStage(j.stage) : ""}
-              </span>
-            </div>
-            {j.stages && j.stages.length > 0 && (
-              <details>
-                <summary>Stage history</summary>
-                <ul>
-                  {j.stages.map((s, i) => (
-                    <li key={i}>
-                      {formatStage(s.stage)} · {formatStage(s.status)}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            {j.budget && (
-              <p>
-                Estimated usage and outstanding reservations total $
-                {j.budget.estimate.toFixed(2)} of ${j.budget.allowance}. The
-                next stage needs a larger allowance.
-              </p>
-            )}
-            {j.error && <p>{j.error}</p>}
-            {!!j.issues?.length && (
-              <details>
-                <summary>Reviewer findings</summary>
-                <ul>
-                  {j.issues.map((issue, i) => (
-                    <li key={i}>{issue}</li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            <div className="actions">
-              {j.budget && (
-                <button
-                  disabled={busy === j.id}
-                  onClick={() =>
-                    void run(j, "fund", { allowance: j.budget!.allowance })
-                  }
-                >
-                  Authorize $3 more and continue
-                </button>
-              )}
-              {j.choices?.map((choice) => (
-                <button
-                  key={choice}
-                  disabled={busy === j.id}
-                  onClick={() => void run(j, "clarify", { choice })}
-                >
-                  {choice}
-                </button>
-              ))}
-              {done && j.article_id && (
-                <a href={"/articles/" + j.article_id}>Open volume →</a>
-              )}
-              {(failed || j.status === "cancelled") && (
-                <button
-                  disabled={busy === j.id}
-                  onClick={() => {
-                    if (
-                      uncertain &&
-                      !window.confirm(
-                        "The provider may already have billed this request. Check API usage before proceeding. Authorize a retry that may incur an additional charge?",
-                      )
-                    )
-                      return;
-                    void run(j, "retry", {
-                      confirmAdditionalCharge: !!uncertain,
-                    });
-                  }}
-                >
-                  {j.issues?.length ? "Continue editing" : "Retry stage"}
-                </button>
-              )}
-              {["queued", "running", "clarify", "budget"].includes(
-                j.status,
-              ) && (
-                <button
-                  disabled={busy === j.id}
-                  onClick={() => void run(j, "cancel")}
-                >
-                  Cancel job
-                </button>
-              )}
-            </div>
+      {jobs.length > 1 && (
+        <label className="job-picker">
+          Activity{" "}
+          <select
+            value={selected.id}
+            onChange={(e) => setChoice(Number(e.target.value))}
+          >
+            {jobs.map((j) => (
+              <option key={j.id} value={j.id}>
+                {j.query} · {j.kind === "cover" ? "Cover" : j.stage} ·{" "}
+                {j.status}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="job" key={j.id}>
+        <div className="job-header">
+          <div>
+            <small>
+              {j.kind === "cover" ? "Cover studio" : "Editorial desk"}
+            </small>
+            <h3>{j.query}</h3>
           </div>
-        );
-      })}
+          <span className="job-state" role="status">
+            {j.status === "budget"
+              ? "Awaiting budget approval"
+              : formatStage(j.status)}
+          </span>
+        </div>
+        <EditorialProgress job={j} />
+        {j.budget && (
+          <p>
+            Estimated usage and outstanding reservations total $
+            {j.budget.estimate.toFixed(2)} of ${j.budget.allowance}. The next
+            stage needs a larger allowance.
+          </p>
+        )}
+        {j.error && <p>{j.error}</p>}
+        {!!j.issues?.length && (
+          <details>
+            <summary>Reviewer findings</summary>
+            <ul>
+              {j.issues.map((issue, i) => (
+                <li key={i}>{issue}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+        <div className="actions">
+          {j.budget && (
+            <button
+              disabled={busy === j.id}
+              onClick={() =>
+                void run(j, "fund", { allowance: j.budget!.allowance })
+              }
+            >
+              Authorize $3 more and continue
+            </button>
+          )}
+          {j.choices?.map((choice) => (
+            <button
+              key={choice}
+              disabled={busy === j.id}
+              onClick={() => void run(j, "clarify", { choice })}
+            >
+              {choice}
+            </button>
+          ))}
+          {done && j.article_id && (
+            <a href={"/articles/" + j.article_id}>Open volume →</a>
+          )}
+          {(failed || j.status === "cancelled") && (
+            <button
+              disabled={busy === j.id}
+              onClick={() => {
+                if (
+                  uncertain &&
+                  !window.confirm(
+                    "The provider may already have billed this request. Check API usage before proceeding. Authorize a retry that may incur an additional charge?",
+                  )
+                )
+                  return;
+                void run(j, "retry", {
+                  confirmAdditionalCharge: !!uncertain,
+                });
+              }}
+            >
+              {j.issues?.length ? "Continue editing" : "Retry stage"}
+            </button>
+          )}
+          {["queued", "running", "clarify", "budget"].includes(j.status) && (
+            <button
+              disabled={busy === j.id}
+              onClick={() => void run(j, "cancel")}
+            >
+              Cancel job
+            </button>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

@@ -44,7 +44,7 @@ flock -n "$DATA_DIR/.worker.lock" npm run worker
 
 Enter a subject or a question. Arrow keys select local suggestions and Enter submits. An exact saved query opens its volume immediately. New wording goes to the librarian for resolution. Choose a subject if the query needs clarification. You can close the page while editorial work runs. The reviewer can request additional research or editing within a cumulative $3 volume allowance. Approve another $3 on a paused job to continue. Choose Update in the reader to research a new edition using current sources.
 
-Select a spine to reveal its cover and open the article. The reader has source links beside the claims, a reference list and previous editions. Open the library menu for API usage, or choose List on any shelf. Use the reader's cover action to request another illustration. A private library starts empty.
+Select a spine to reveal its cover and open the article. The reader has source links beside the claims, a reference list and previous editions. Eligible editions include a locally cached illustration with attribution and its reuse license. [Article figures](docs/FIGURES.md) Open the library menu for API usage, or choose List on any shelf. Use the reader's cover action to request another illustration. A private library starts empty.
 
 | Documentation | Contents |
 | --- | --- |

@@ -19,7 +19,12 @@ export type Job = {
   budget?: { allowance: number; estimate: number };
   choices: string[];
   kind: string;
-  stages?: { stage: string; status: string }[];
+  updated: string;
+  typicalMs?: number;
+  sources: number;
+  hasDraft: boolean;
+  broadening?: boolean;
+  stages?: { stage: string; count: number }[];
 };
 export type Library = {
   articles: Article[];
@@ -36,6 +41,7 @@ export type Source = {
 };
 export type Detail = {
   article: Article;
+  figure?: import("../server/figures").Figure | null;
   content: {
     summary: string;
     summaryCitations: number[];

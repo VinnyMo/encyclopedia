@@ -119,6 +119,9 @@ export function extractPage(html: string) {
   )
     .first()
     .attr("content");
+  // Keep adjacent publisher paragraphs and list items separated when their
+  // markup has no whitespace between closing and opening tags.
+  $("p,h1,h2,h3,h4,li,td,th,br").append(" ");
   return {
     text: $("body").text(),
     published:
@@ -134,8 +137,7 @@ function normalize(text: string) {
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
+    .trim();
 }
 
 type Annotation = {
@@ -150,7 +152,12 @@ type Item = {
   content?: { type: string; text?: string; annotations?: Annotation[] }[];
   action?: { sources?: { url: string }[] };
 };
-type Evidence = { quote: string; finding: string };
+type Evidence = {
+  quote: string;
+  finding: string;
+  facet?: string;
+  context?: string;
+};
 type Source = {
   url: string;
   title: string;
@@ -168,6 +175,8 @@ export async function groundResearch(
   fetchPage = async (raw: string) =>
     extractPage(await readPage(sourceURL(raw))),
 ) {
+  let scope: "focused" | "overview" | undefined;
+  let facets: string[] = [];
   const consulted = new Set<string>();
   const candidates = new Map<
     string,
@@ -180,6 +189,21 @@ export async function groundResearch(
     for (const part of item.content ?? []) {
       if (part.type !== "output_text" || !part.text) continue;
       const text = part.text;
+      const header = /^SCOPE\s*\|\s*(overview|focused)\b(.*)$/im.exec(text);
+      if (header && !scope) {
+        scope = header[1].toLowerCase() === "overview" ? "overview" : "focused";
+        facets =
+          scope === "overview"
+            ? [
+                ...new Set(
+                  header[2]
+                    .split("|")
+                    .map((f) => f.trim().slice(0, 120))
+                    .filter(Boolean),
+                ),
+              ].slice(0, 7)
+            : [];
+      }
       for (const a of part.annotations ?? []) {
         if (
           a.type !== "url_citation" ||
@@ -211,12 +235,13 @@ export async function groundResearch(
         const lineEnd = nextBreak === -1 ? text.length : nextBreak;
         if (end > lineEnd) continue;
         const prefix = text.slice(lineStart, start).trim();
-        const pattern = /^(?:[-*]\s+)?EVIDENCE\s*\|\s*([^|]+?)\s*\|\s*(.+)$/i;
+        const pattern =
+          /^(?:[-*]\s+)?EVIDENCE(?:\s+(\d+))?\s*\|\s*([^|]+?)\s*\|\s*(.+)$/i;
         const match =
           pattern.exec(prefix) ??
           pattern.exec(text.slice(lineStart, lineEnd).trim());
         if (!match) continue;
-        const quote = match[1].trim().replace(/^["“]|["”]$/g, "");
+        const quote = match[2].trim().replace(/^["“]|["”]$/g, "");
         if (
           quote.length < 16 ||
           quote.length > 205 ||
@@ -243,7 +268,8 @@ export async function groundResearch(
         });
         candidate.excerpts.push({
           quote,
-          finding: match[2].trim().slice(0, 900),
+          finding: match[3].trim().slice(0, 600),
+          facet: facets[Number(match[1]) - 1],
         });
         candidates.set(url.href, candidate);
       }
@@ -258,13 +284,38 @@ export async function groundResearch(
         try {
           const page = await fetchPage(source.url);
           const pageText = normalize(page.text);
+          const folded = pageText.toLowerCase();
           let words = 0;
           for (const excerpt of excerpts) {
             const n = excerpt.quote.split(/\s+/).length;
-            if (words + n > 25 || !pageText.includes(normalize(excerpt.quote)))
+            const anchor = normalize(excerpt.quote);
+            const start = folded.indexOf(anchor.toLowerCase());
+            if (
+              words + n > 25 ||
+              start < 0 ||
+              source.evidence.length >= 3 ||
+              pageText.slice(start, start + anchor.length).toLowerCase() !==
+                anchor.toLowerCase()
+            )
               continue;
+            // Preserve case in the downloaded evidence (chemical symbols and units
+            // are case-sensitive). Retain a small window around the located anchor.
+            const left = pageText.slice(Math.max(0, start - 160), start);
+            const right = pageText.slice(
+              start + anchor.length,
+              start + anchor.length + 220,
+            );
+            const context =
+              left.slice(left.length === 160 ? left.indexOf(" ") + 1 : 0) +
+              pageText.slice(start, start + anchor.length) +
+              right.slice(
+                0,
+                right.length === 220
+                  ? Math.max(0, right.lastIndexOf(" "))
+                  : right.length,
+              );
             if (!source.evidence.some((e) => e.quote === excerpt.quote)) {
-              source.evidence.push(excerpt);
+              source.evidence.push({ ...excerpt, context });
               words += n;
             }
           }
@@ -286,6 +337,8 @@ export async function groundResearch(
     evidence: s.evidence,
   }));
   return {
+    scope,
+    facets,
     sources,
     brief,
     consulted: [...consulted].slice(0, 80),
