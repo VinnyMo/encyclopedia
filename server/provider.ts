@@ -55,6 +55,7 @@ type Hooks = {
   signal?: AbortSignal;
 };
 type Inputs = {
+  tokenLimits?: Record<string, number>;
   query?: string;
   title?: string;
   category?: string;
@@ -136,7 +137,10 @@ function maxWebCalls() {
     throw failBefore("MAX_WEB_CALLS must be between 1 and 12.");
   return n;
 }
-export function reserveCost(stage: string) {
+function tokenLimit(stage: Stage, input?: Inputs) {
+  return input?.tokenLimits?.[stage] ?? outputLimit[stage];
+}
+export function reserveCost(stage: string, input?: Inputs) {
   const s = stageName(stage),
     rate = price(s);
   if (s === "Illustrating")
@@ -144,7 +148,7 @@ export function reserveCost(stage: string) {
   const calls = s === "Researching" ? maxWebCalls() : 0;
   return (
     ((maxBytes + 5000 + calls * 32000) * rate.input +
-      outputLimit[s] * rate.output) /
+      tokenLimit(s, input) * rate.output) /
       1e6 +
     calls * 0.01
   );
@@ -285,7 +289,7 @@ function dataFor(stage: Stage, input: Inputs) {
     review: stage === "Editing" ? input.review : undefined,
   };
 }
-function usageFor(response: Response, stage: Stage): Usage {
+function usageFor(response: Response, stage: Stage, request: Inputs): Usage {
   const rate = price(stage);
   const input = response.usage?.input_tokens ?? 0,
     cached = response.usage?.input_tokens_details.cached_tokens ?? 0;
@@ -299,7 +303,7 @@ function usageFor(response: Response, stage: Stage): Usage {
         output * rate.output) /
         1e6 +
       searches * 0.01
-    : reserveCost(stage);
+    : reserveCost(stage, request);
   return { input, cached, output, searches, images: 0, cost };
 }
 function modelEffort(stage: Stage) {
@@ -401,9 +405,9 @@ export async function perform(
   stage: string,
   input: Inputs,
   hooks: Hooks,
-): Promise<{ data: any; usage: Usage }> {
+): Promise<{ data: any; usage: Usage; retryOutputTokens?: number }> {
   const s = stageName(stage);
-  reserveCost(s);
+  reserveCost(s, input);
   if (!process.env.OPENAI_API_KEY?.trim())
     throw failBefore("The worker needs an OpenAI API key.");
   const client = new OpenAI({
@@ -445,7 +449,7 @@ export async function perform(
       background: true,
       store: true,
       service_tier: "default",
-      max_output_tokens: outputLimit[s],
+      max_output_tokens: tokenLimit(s, input),
       reasoning: { effort: modelEffort(s) },
     };
     if (s === "Researching")
@@ -470,7 +474,25 @@ export async function perform(
     await delay(1700, undefined, { signal: hooks.signal });
     response = await retrieve(response.id);
   }
-  const usage = usageFor(response, s);
+  const usage = usageFor(response, s, input);
+  if (response.status === "incomplete") {
+    const reason = response.incomplete_details?.reason ?? "unspecified";
+    if (reason === "max_output_tokens") {
+      const previous = response.max_output_tokens ?? tokenLimit(s, input);
+      const ceiling = modelFor(s).startsWith("gpt-5.4-mini") ? 128000 : 32000;
+      const next = Math.min(ceiling, Math.max(25000, previous * 2));
+      if (next > previous)
+        return { data: null, usage, retryOutputTokens: next };
+    }
+    throw Object.assign(
+      new Error(
+        "OpenAI response incomplete (" +
+          reason +
+          "). No partial output was accepted.",
+      ),
+      { usage, definite: true },
+    );
+  }
   try {
     if (response.status !== "completed")
       throw new Error(

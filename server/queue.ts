@@ -20,8 +20,8 @@ export interface Provider {
     stage: string,
     input: any,
     hooks: { sent: (id: string) => void; responseId?: string },
-  ) => Promise<{ data: any; usage: any }>;
-  reserveCost: (stage: string) => number;
+  ) => Promise<{ data: any; usage: any; retryOutputTokens?: number }>;
+  reserveCost: (stage: string, input?: any) => number;
   modelFor?: (stage: string) => string;
 }
 const completed = "completed";
@@ -337,7 +337,7 @@ export async function tick(provider: Provider) {
         transaction(() =>
           reserve(
             job,
-            provider.reserveCost(job.stage),
+            provider.reserveCost(job.stage, input),
             provider.modelFor?.(job.stage) ?? "fixture",
           ),
         );
@@ -357,6 +357,19 @@ export async function tick(provider: Provider) {
         "cancelling"
       ) {
         run("UPDATE jobs SET status='cancelled' WHERE id=?", job.id);
+        return;
+      }
+      if (response.retryOutputTokens !== undefined) {
+        state.tokenLimits = {
+          ...state.tokenLimits,
+          [job.stage]: response.retryOutputTokens,
+        };
+        run(
+          "UPDATE jobs SET state=?,status='queued',updated=? WHERE id=?",
+          JSON.stringify(state),
+          now(),
+          job.id,
+        );
         return;
       }
       const data = response.data;
@@ -476,14 +489,15 @@ export async function tick(provider: Provider) {
       const expired =
         replaying &&
         [404, 410].includes((e as { status?: number }).status ?? 0);
-      if (expired)
+      // Release the saved ID after a definitive result or an expired provider record.
+      if (expired || (replaying && error.definite))
         run(
           "UPDATE jobs SET state=json_remove(state,'$.replayReviewId') WHERE id=?",
           job.id,
         );
       const message = expired
         ? "The saved provider review is unavailable. Retry to request a fresh review of this draft."
-        : replaying
+        : replaying && !error.definite
           ? "Could not retrieve the saved review. Retry to retrieve it again."
           : ambiguous
             ? "Provider outcome unknown. Review usage before authorizing a retry."

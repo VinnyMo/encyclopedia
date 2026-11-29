@@ -122,12 +122,15 @@ export function search(query: string) {
   });
 }
 
-// Older workers settled the review call but discarded its feedback on the second rejection.
+// Recover details from a settled review when an older worker saved only a generic failure.
 export function retryJob(job: Record<string, any>) {
   const state = JSON.parse(job.state);
   if (
     job.stage === "Reviewing" &&
-    job.error === "Revision still requires editorial corrections"
+    [
+      "Revision still requires editorial corrections",
+      "OpenAI response ended with status incomplete.",
+    ].includes(job.error)
   ) {
     state.replayReviewId = one(
       "SELECT response_id FROM calls WHERE job_id=? AND stage='Reviewing' AND status='settled' ORDER BY id DESC LIMIT 1",
