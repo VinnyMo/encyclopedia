@@ -28,6 +28,7 @@ export function EditorialProgress({ job }: { job: Job }) {
     Reviewing: "Reviewing claims and citations",
     Editing: "Revising the draft",
     Publishing: "Preparing the published edition",
+    "Finding a figure": "Looking for a photograph or diagram",
     Illustrating:
       job.kind === "figure"
         ? "Illustrating the selected passage"

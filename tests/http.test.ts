@@ -189,7 +189,32 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
       const job = await (await post(endpoint, body)).json();
       assert.ok(job.jobId);
       assert.deepEqual(await (await post(endpoint, body)).json(), job);
-      await tick(fixture);
+      if (n === 0) {
+        await tick({
+          ...fixture,
+          findSectionFigure: async () => ({
+            ...article.figure,
+            kind: "photograph",
+          }),
+        });
+        assert.equal(
+          one("SELECT count(*) n FROM calls WHERE job_id=?", job.jobId)!.n,
+          0,
+        );
+      } else {
+        await tick({
+          ...fixture,
+          findSectionFigure: async (_s, _d, previous) => {
+            assert.equal(previous, article.figure.file);
+            return null;
+          },
+        });
+        assert.equal(
+          one("SELECT stage FROM jobs WHERE id=?", job.jobId)!.stage,
+          "Illustrating",
+        );
+        await tick(fixture);
+      }
       const edition = await (await get("articles/1")).json();
       assert.equal(edition.sectionFigures.length, 1);
       assert.equal(edition.reviewed, article.reviewed);
@@ -197,7 +222,7 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
         (await get("figures/" + edition.sectionFigures[0].file)).headers.get(
           "content-type",
         ),
-        "image/webp",
+        n === 0 ? "image/png" : "image/webp",
       );
     }
     assert.equal(
@@ -305,6 +330,58 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
     const reconsidered = await (await get("articles/1")).json();
     assert.equal(reconsidered.content.summary, "A revised introduction.");
     assert.deepEqual(reconsidered.content.sections, expanded.content.sections);
+    // A keep decision on an already-published edition can be overridden independently.
+    const kept = reconsidered.revisions[0].id;
+    run(
+      "UPDATE revisions SET metadata=json_set(metadata,'$.review.split',NULL) WHERE id=?",
+      kept,
+    );
+    const choicesRoute = "articles/1/split-options";
+    const gather = await (await post(choicesRoute, { revision: kept })).json();
+    assert.ok(gather.jobId);
+    assert.equal(
+      (await (await post(choicesRoute, { revision: kept })).json()).jobId,
+      gather.jobId,
+    );
+    const options = [
+      { title: "One example", reason: "First facet" },
+      { title: "Another example", reason: "Second facet" },
+    ];
+    await tick({
+      ...fixture,
+      perform: async (stage) => {
+        assert.equal(stage, "Proposing split titles");
+        return { data: { options }, usage: { cost: 0.001 } };
+      },
+    });
+    assert.deepEqual(
+      (await (await get(choicesRoute + "?revision=" + kept)).json()).options,
+      options,
+    );
+    assert.equal(
+      (await post(splitRoute, { revision: kept, title: "Forged title" }))
+        .status,
+      409,
+    );
+    assert.equal(
+      (await post(splitRoute, { revision: edition, title: options[1].title }))
+        .status,
+      409,
+    );
+    const alternative = await (
+      await post(splitRoute, { revision: kept, title: options[1].title })
+    ).json();
+    assert.equal(
+      JSON.parse(
+        one("SELECT state FROM jobs WHERE id=?", alternative.jobId)!.state,
+      ).splitBrief.companion,
+      options[1].title,
+    );
+    assert.equal(
+      (await post(splitRoute, { revision: kept, title: options[0].title }))
+        .status,
+      409,
+    );
     const refresh = await (await post("articles/1/update", {})).json();
     assert.ok(refresh.jobId);
     assert.deepEqual(

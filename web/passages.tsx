@@ -84,35 +84,9 @@ export function SentenceMenu({
   close: () => void;
   submit: (action: string, question: string) => Promise<void>;
 }) {
-  const ref = useRef<HTMLDialogElement>(null),
-    [question, setQuestion] = useState(""),
+  const [question, setQuestion] = useState(""),
     [busy, setBusy] = useState(false),
     [err, setErr] = useState("");
-  useLayoutEffect(() => {
-    const dialog = ref.current!;
-    dialog.showModal();
-    function place() {
-      const rect = anchor.getBoundingClientRect();
-      dialog.style.left =
-        Math.max(8, Math.min(innerWidth - dialog.offsetWidth - 8, rect.left)) +
-        "px";
-      dialog.style.top =
-        Math.max(
-          8,
-          Math.min(innerHeight - dialog.offsetHeight - 8, rect.bottom + 10),
-        ) + "px";
-    }
-    place();
-    const resize = new ResizeObserver(place);
-    resize.observe(dialog);
-    window.addEventListener("resize", place);
-    return () => {
-      resize.disconnect();
-      window.removeEventListener("resize", place);
-      dialog.close();
-      anchor.focus({ preventScroll: true });
-    };
-  }, [anchor]);
   async function start(action: string) {
     if (busy) return;
     setBusy(true);
@@ -125,24 +99,7 @@ export function SentenceMenu({
     }
   }
   return (
-    <dialog
-      ref={ref}
-      className="sentence-menu"
-      aria-label="Sentence actions"
-      onCancel={close}
-      onClick={(e) => {
-        if (e.target === ref.current) {
-          const r = ref.current.getBoundingClientRect();
-          if (
-            e.clientX < r.left ||
-            e.clientX > r.right ||
-            e.clientY < r.top ||
-            e.clientY > r.bottom
-          )
-            close();
-        }
-      }}
-    >
+    <Bubble anchor={anchor} close={close} label="Sentence actions">
       <div className="actions">
         {(selection.section === -1
           ? ["Reconsider"]
@@ -178,6 +135,67 @@ export function SentenceMenu({
         </form>
       )}
       {err && <p role="alert">{err}</p>}
+    </Bubble>
+  );
+}
+
+export function Bubble({
+  anchor,
+  close,
+  label,
+  children,
+}: {
+  anchor: HTMLElement;
+  close: () => void;
+  label: string;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    function place() {
+      const rect = anchor.getBoundingClientRect();
+      dialog.style.left =
+        Math.max(8, Math.min(innerWidth - dialog.offsetWidth - 8, rect.left)) +
+        "px";
+      dialog.style.top =
+        Math.max(
+          8,
+          Math.min(innerHeight - dialog.offsetHeight - 8, rect.bottom + 10),
+        ) + "px";
+    }
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(dialog);
+    window.addEventListener("resize", place);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener("resize", place);
+      dialog.close();
+      anchor.focus({ preventScroll: true });
+    };
+  }, [anchor]);
+  return (
+    <dialog
+      ref={ref}
+      className="sentence-menu"
+      aria-label={label}
+      onCancel={close}
+      onClick={(e) => {
+        if (e.target === ref.current) {
+          const r = ref.current.getBoundingClientRect();
+          if (
+            e.clientX < r.left ||
+            e.clientX > r.right ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom
+          )
+            close();
+        }
+      }}
+    >
+      {children}
     </dialog>
   );
 }

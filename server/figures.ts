@@ -23,6 +23,7 @@ type Page = {
   pageimage?: string;
   thumbnail?: { source?: string };
   title: string;
+  index?: number;
   imagerepository?: string;
   imageinfo?: {
     thumburl?: string;
@@ -31,6 +32,7 @@ type Page = {
     thumbmime?: string;
     mime?: string;
     descriptionurl?: string;
+    commonmetadata?: { name: string; value: unknown }[];
     extmetadata?: Metadata;
   }[];
 };
@@ -132,7 +134,7 @@ async function bounded(
   return Buffer.concat(chunks, size);
 }
 
-async function page(
+async function queryPages(
   host: string,
   params: Record<string, string>,
   signal: AbortSignal,
@@ -147,7 +149,15 @@ async function page(
   const bytes = await bounded(url, signal, 256_000, "application/json");
   const pages: Page[] | undefined = JSON.parse(bytes.toString("utf8")).query
     ?.pages;
-  if (pages?.length === 1 && !pages[0].missing) return pages[0];
+  return pages?.filter((p) => !p.missing) ?? [];
+}
+async function page(
+  host: string,
+  params: Record<string, string>,
+  signal: AbortSignal,
+) {
+  const pages = await queryPages(host, params, signal);
+  return pages.length === 1 ? pages[0] : undefined;
 }
 
 function rasterDimensions(bytes: Buffer, mime: string): number[] {
@@ -179,6 +189,15 @@ function rasterDimensions(bytes: Buffer, mime: string): number[] {
   return [];
 }
 
+const imageInfo = {
+  prop: "imageinfo",
+  iiprop: "url|mime|thumbmime|size|commonmetadata|extmetadata",
+  iilimit: "1",
+  iiurlwidth: "960",
+  iiextmetadatalanguage: "en",
+  iiextmetadatafilter:
+    "LicenseShortName|LicenseUrl|Copyrighted|Artist|Credit|Attribution|ImageDescription|Restrictions|Categories",
+};
 /** Best-effort, single-topic lookup. An optional figure has one shared network deadline. */
 export async function acquireFigure(
   title: string,
@@ -214,16 +233,22 @@ export async function acquireFigure(
       "commons.wikimedia.org",
       {
         titles: "File:" + topic.pageimage,
-        prop: "imageinfo",
-        iiprop: "url|mime|thumbmime|size|extmetadata",
-        iilimit: "1",
-        iiurlwidth: "960",
-        iiextmetadatalanguage: "en",
-        iiextmetadatafilter:
-          "LicenseShortName|LicenseUrl|Copyrighted|Artist|Credit|Attribution|ImageDescription|Restrictions",
+        ...imageInfo,
       },
       signal,
     );
+    return commons ? await storeFigure(commons, dataDir, signal, lead) : null;
+  } catch {
+    return null;
+  }
+}
+async function storeFigure(
+  commons: Page,
+  dataDir: string,
+  signal: AbortSignal,
+  lead?: URL,
+) {
+  try {
     const info = commons?.imageinfo?.[0],
       meta = info?.extmetadata,
       asset = thumbnail(info?.thumburl);
@@ -233,7 +258,7 @@ export async function acquireFigure(
       !info ||
       !meta ||
       !asset ||
-      lead.pathname !== asset.pathname ||
+      (lead && lead.pathname !== asset.pathname) ||
       plain(meta.Restrictions?.value)
     )
       return null;
@@ -312,4 +337,128 @@ export async function acquireFigure(
   } catch {
     return null;
   }
+}
+
+export type PublicFigure = Figure & { kind: "photograph" | "diagram" };
+const stopWords = new Set(
+  "about above after against also among and are around because been before being between both can central chapter could described does during each effects especially exists first form from general have history how important include into known large major may most near often only other over overview part related section some such system than that the their them then there these they this through under used using very what when where which while with within would".split(
+    " ",
+  ),
+);
+function keywords(value: string) {
+  return [
+    ...new Set(
+      (value.toLowerCase().match(/[\p{L}\d]{3,}/gu) ?? []).filter(
+        (t) => !stopWords.has(t),
+      ),
+    ),
+  ];
+}
+function classify(p: Page) {
+  const info = p.imageinfo?.[0];
+  const meta = info?.extmetadata;
+  const description = plain(meta?.ImageDescription?.value);
+  const labels = [p.title, description, meta?.Categories?.value]
+    .join(" ")
+    .replaceAll("_", " ")
+    .toLowerCase();
+  if (
+    /\b(?:ai.generated|artificial intelligence.generated|generative ai|midjourney|stable diffusion|dall.e|artist.s (?:impression|concept)|artist rendering)\b/.test(
+      labels,
+    )
+  )
+    return;
+  if (
+    /\b(?:diagrams?|schematics?|infographics?|graphs?|charts?|cross.sections?|maps?)\b/.test(
+      labels,
+    )
+  )
+    return "diagram" as const;
+  if (
+    /\b(?:illustrations?|paintings?|drawings?|renderings?|simulations?|engravings?)\b/.test(
+      labels,
+    )
+  )
+    return;
+  if (
+    info?.commonmetadata?.some(
+      (m) =>
+        ["Model", "ExposureTime", "FNumber", "FocalLength"].includes(m.name) &&
+        m.value,
+    ) ||
+    /\b(?:photographs?|photographed|photography|satellite imagery|photomicrographs?)\b/.test(
+      labels,
+    )
+  )
+    return "photograph" as const;
+}
+export async function findSectionFigure(
+  selection: { originTitle: string; heading: string; sentence: string },
+  dataDir: string,
+  previousFile?: string,
+): Promise<PublicFigure | null> {
+  const signal = AbortSignal.timeout(18000);
+  const subject = keywords(selection.originTitle),
+    heading = keywords(selection.heading),
+    passage = keywords(selection.sentence);
+  const focus = passage.filter(
+    (w) => !subject.includes(w) && !heading.includes(w),
+  );
+  const queries = [
+    [...subject.slice(0, 2), ...heading.slice(0, 2)],
+    [...subject.slice(0, 2), ...focus.slice(0, 2)],
+    [...heading.slice(0, 2), ...focus.slice(0, 1)],
+  ];
+  const searches = await Promise.all(
+    [...new Set(queries.map((q) => q.join(" ")).filter(Boolean))].map((q) =>
+      queryPages(
+        "commons.wikimedia.org",
+        {
+          generator: "search",
+          gsrnamespace: "6",
+          gsrlimit: "8",
+          gsrsearch: q,
+          ...imageInfo,
+        },
+        signal,
+      ).catch(() => []),
+    ),
+  );
+  const ranked = searches
+    .flat()
+    .flatMap((page) => {
+      const kind = classify(page);
+      const words = new Set(
+        keywords(
+          page.title +
+            " " +
+            plain(page.imageinfo?.[0]?.extmetadata?.ImageDescription?.value),
+        ),
+      );
+      const hits = (keys: string[]) => keys.filter((k) => words.has(k)).length;
+      const specific = hits(heading) + hits(focus);
+      if (
+        !kind ||
+        (subject.length && !hits(subject) && hits(passage) < 2) ||
+        (!specific && (heading.length || focus.length))
+      )
+        return [];
+      return [
+        { page, kind, score: specific * 2 + hits(subject) + hits(passage) },
+      ];
+    })
+    .sort(
+      (a, b) =>
+        Number(b.kind === "photograph") - Number(a.kind === "photograph") ||
+        b.score - a.score,
+    );
+  const seen = new Set<string>();
+  for (const { page, kind } of ranked) {
+    if (signal.aborted) break;
+    if (seen.has(page.title)) continue;
+    seen.add(page.title);
+    const figure = await storeFigure(page, dataDir, signal);
+    if (figure && figure.file !== previousFile) return { ...figure, kind };
+  }
+  return null;
 }

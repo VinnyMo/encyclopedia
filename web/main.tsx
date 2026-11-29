@@ -98,7 +98,8 @@ function App() {
           if (
             (selected?.kind === "article" ||
               selected?.kind === "figure" ||
-              selected?.kind === "scope") &&
+              selected?.kind === "scope" ||
+              selected?.kind === "split-options") &&
             selected.status === "completed" &&
             selected.article_id
           ) {

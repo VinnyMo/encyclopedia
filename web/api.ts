@@ -46,7 +46,16 @@ export type Detail = {
     assessed: boolean;
     proposal: { title: string; reason: string } | null;
   };
-  sectionFigures?: { heading: string; file: string; caption: string }[];
+  sectionFigures?: {
+    heading: string;
+    file: string;
+    caption: string;
+    kind?: "photograph" | "diagram";
+    sourceUrl?: string;
+    license?: string;
+    licenseUrl?: string;
+    attribution?: string;
+  }[];
   figure?: import("../server/figures").Figure | null;
   content: {
     summary: string;

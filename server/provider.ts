@@ -37,6 +37,9 @@ const content = z.object({
 const splitProposal = z
   .object({ title: text(160), reason: text(450) })
   .nullable();
+const splitChoices = z.object({
+  options: z.array(splitProposal.unwrap()).length(2),
+});
 const review = z.object({
   split: splitProposal.optional(),
   approved: z.boolean(),
@@ -95,6 +98,7 @@ const roles = {
   Writing: "AUTHOR",
   Reviewing: "REVIEWER",
   "Assessing scope": "REVIEWER",
+  "Proposing split titles": "REVIEWER",
   Editing: "EDITOR",
   Illustrating: "ILLUSTRATOR",
 } as const;
@@ -104,6 +108,7 @@ const outputLimit = {
   Writing: 7200,
   Reviewing: 7200,
   "Assessing scope": 1000,
+  "Proposing split titles": 2000,
   Editing: 7200,
   Illustrating: 0,
 };
@@ -226,6 +231,7 @@ export function validateReview(value: unknown, draft: Content) {
   return decision;
 }
 function schemaFor(stage: Stage) {
+  if (stage === "Proposing split titles") return splitChoices;
   if (stage === "Assessing scope") return z.object({ split: splitProposal });
   if (stage === "Identifying topic")
     return topic.extend({ targetId: z.number().int().positive().nullable() });
@@ -291,7 +297,8 @@ function dataFor(stage: Stage, input: Inputs) {
       ? { scope: input.research.scope, facets: input.research.facets }
       : undefined,
   };
-  if (stage === "Assessing scope") return { ...subject, edition: input.prior };
+  if (stage === "Assessing scope" || stage === "Proposing split titles")
+    return { ...subject, edition: input.prior };
   if (stage === "Identifying topic")
     return { ...subject, candidates: input.candidates };
   if (stage === "Researching")
@@ -569,7 +576,8 @@ export async function perform(
       };
     } else {
       const result = JSON.parse(response.output_text);
-      if (s === "Assessing scope")
+      if (s === "Proposing split titles") data = splitChoices.parse(result);
+      else if (s === "Assessing scope")
         data = z.object({ split: splitProposal }).parse(result);
       else if (s === "Identifying topic") {
         data = topic

@@ -1,8 +1,8 @@
 import { recover, tick } from "./queue.ts";
 import { setting } from "./db.ts";
-import { acquireFigure } from "./figures.ts";
+import { acquireFigure, findSectionFigure } from "./figures.ts";
 import * as editorial from "./provider.ts";
-const provider = { ...editorial, acquireFigure };
+const provider = { ...editorial, acquireFigure, findSectionFigure };
 recover();
 let stop = false;
 process.on("SIGTERM", () => {

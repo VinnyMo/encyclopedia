@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Visualize now prefers credited Commons photographs, then diagrams, before generating a section illustration. Owners can open a keep-as-one-volume review decision to request two companion titles and select a split.
+
 Editorial activity now shows fixed milestones, the current task and observed stage timing. Broad articles receive targeted research across subject areas and checked sources. Editions support attributed Commons figures. Update article is available beneath the title and on a selected shelf volume.
 
 Volumes now have renewable $3 estimated allowances shared across research, edits, covers and later editions. The reader can request current research with Update. The librarian considers volume scope and section headings when assigning a focused question to an existing volume.

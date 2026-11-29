@@ -1,3 +1,4 @@
+import { SplitOptions } from "./split-options";
 import { prose } from "../server/passages";
 import { Passage, SentenceMenu, type Selection } from "./passages";
 import React, { useEffect, useState } from "react";
@@ -174,7 +175,11 @@ export function Reader({
             </button>
           )}
           {!revision && d.scope?.assessed && !d.scope.proposal && (
-            <small>Scope reviewed · Keep as one volume</small>
+            <SplitOptions
+              id={a.id}
+              revision={d.revisions[0].id}
+              notify={notify}
+            />
           )}
           {confirmSplit && d.scope?.proposal && (
             <div className="confirm">
@@ -275,7 +280,31 @@ export function Reader({
                   />
                   <figcaption>
                     {f.caption}
-                    <small>AI-generated illustration</small>
+                    <small>
+                      {f.sourceUrl ? (
+                        <>
+                          {f.kind === "photograph" ? "Photograph" : "Diagram"} ·{" "}
+                          {f.attribution} ·{" "}
+                          <a
+                            href={f.sourceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            Wikimedia Commons
+                          </a>{" "}
+                          ·{" "}
+                          <a
+                            href={f.licenseUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {f.license}
+                          </a>
+                        </>
+                      ) : (
+                        "AI-generated illustration"
+                      )}
+                    </small>
                   </figcaption>
                 </figure>
               ))}

@@ -1,4 +1,4 @@
-import type { Figure } from "./figures.ts";
+import type { Figure, findSectionFigure } from "./figures.ts";
 import { budgetFor } from "./budget.ts";
 import { writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
@@ -13,10 +13,12 @@ import {
   one,
   run,
   setting,
+  scopeDecision,
   transaction,
 } from "./db.ts";
 type Row = Record<string, any>;
 export interface Provider {
+  findSectionFigure?: typeof findSectionFigure;
   acquireFigure?: (title: string, dir: string) => Promise<Figure | null>;
   perform: (
     stage: string,
@@ -27,6 +29,34 @@ export interface Provider {
   modelFor?: (stage: string) => string;
 }
 const completed = "completed";
+function publishSectionFigure(job: Row, state: Row, figure: Row) {
+  const prior = one(
+    "SELECT * FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+    job.article_id,
+  )!;
+  const metadata = JSON.parse(prior.metadata);
+  const decision = scopeDecision(prior);
+  if (decision.assessed)
+    metadata.review = { ...metadata.review, split: decision.proposal };
+  const figures = (metadata.sectionFigures ?? []).filter(
+    (f: Row) => f.heading !== state.selection.heading,
+  );
+  figures.push({ ...figure, heading: state.selection.heading });
+  run(
+    "INSERT INTO revisions(article_id,created,content,sources,metadata) VALUES(?,?,?,?,?)",
+    job.article_id,
+    now(),
+    prior.content,
+    prior.sources,
+    JSON.stringify({
+      ...metadata,
+      reviewed: metadata.reviewed ?? prior.created,
+      sectionFigures: figures,
+      illustrationJobId: job.id,
+    }),
+  );
+  advance(job, {}, "Illustrated", completed);
+}
 function advance(job: Row, state: Row, stage: string, status = "queued") {
   run(
     "INSERT INTO stages(job_id,stage,created) VALUES(?,?,?)",
@@ -404,7 +434,7 @@ export async function tick(provider: Provider) {
       return true;
     }
     if (
-      job.kind === "scope" &&
+      ["scope", "split-options"].includes(job.kind) &&
       one("SELECT max(id) id FROM revisions WHERE article_id=?", job.article_id)
         ?.id !== state.edition
     )
@@ -432,6 +462,34 @@ export async function tick(provider: Provider) {
       throw new Error(
         "The selected section has changed. Select a sentence in the current edition.",
       );
+    if (job.stage === "Finding a figure") {
+      const previous = one(
+        "SELECT metadata FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+        job.article_id,
+      );
+      const priorFigure = JSON.parse(previous!.metadata).sectionFigures?.find(
+        (f: Row) => f.heading === state.selection.heading,
+      );
+      const figure = await provider.findSectionFigure?.(
+        state.selection,
+        dir,
+        priorFigure?.file,
+      );
+      transaction(() => {
+        if (
+          one("SELECT status FROM jobs WHERE id=?", job.id)?.status ===
+          "cancelling"
+        ) {
+          run(
+            "UPDATE jobs SET status='cancelled',updated=? WHERE id=?",
+            now(),
+            job.id,
+          );
+        } else if (figure) publishSectionFigure(job, state, figure);
+        else advance(job, state, "Illustrating");
+      });
+      return true;
+    }
     const replay = job.stage === "Reviewing" && state.replayReviewId;
     replaying = Boolean(replay);
     if (!replay)
@@ -477,6 +535,24 @@ export async function tick(provider: Provider) {
       }
       const data = response.data;
       switch (job.stage) {
+        case "Proposing split titles": {
+          const names = data.options.map((o: Row) => norm(o.title));
+          if (
+            names.length !== 2 ||
+            names.includes("") ||
+            new Set([...names, norm(input.title)]).size !== 3
+          )
+            throw new Error(
+              "The reviewer did not return two distinct companion titles. Retry to request another pair.",
+            );
+          advance(
+            job,
+            { edition: state.edition, options: data.options },
+            "Split titles ready",
+            completed,
+          );
+          break;
+        }
         case "Assessing scope":
           advance(
             job,
@@ -714,11 +790,6 @@ export async function tick(provider: Provider) {
         }
         case "Illustrating": {
           if (job.kind === "figure") {
-            const prior = one(
-              "SELECT * FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
-              job.article_id,
-            )!;
-            const metadata = JSON.parse(prior.metadata);
             const file =
               createHash("sha256").update(data.webp).digest("hex") + ".webp";
             mkdirSync(resolve(dir, "figures"), {
@@ -729,28 +800,10 @@ export async function tick(provider: Provider) {
               temp = target + "." + randomUUID();
             writeFileSync(temp, data.webp, { mode: 0o600 });
             renameSync(temp, target);
-            const figures = (metadata.sectionFigures ?? []).filter(
-              (f: Row) => f.heading !== state.selection.heading,
-            );
-            figures.push({
-              heading: state.selection.heading,
-              caption: state.selection.sentence,
+            publishSectionFigure(job, state, {
               file,
+              caption: state.selection.sentence,
             });
-            run(
-              "INSERT INTO revisions(article_id,created,content,sources,metadata) VALUES(?,?,?,?,?)",
-              job.article_id,
-              now(),
-              prior.content,
-              prior.sources,
-              JSON.stringify({
-                ...metadata,
-                reviewed: metadata.reviewed ?? prior.created,
-                sectionFigures: figures,
-                illustrationJobId: job.id,
-              }),
-            );
-            advance(job, {}, "Illustrated", completed);
             break;
           }
           const target = resolve(dir, "covers", job.article_id + ".webp"),

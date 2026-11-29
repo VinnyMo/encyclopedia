@@ -22,6 +22,7 @@ import {
   retryJob,
   updateArticle,
   scopeDecision,
+  splitOptions,
 } from "./db.ts";
 import { allowed, digest, session, valid } from "./auth.ts";
 const port = setting("PORT", 4783, 1, 65535),
@@ -292,7 +293,9 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       );
       return json(res, {});
     }
-    const split = path.match(/^\/api\/articles\/(\d+)\/(scope|split)$/);
+    const split = path.match(
+      /^\/api\/articles\/(\d+)\/(scope|split|split-options)$/,
+    );
     if (split)
       return json(
         res,
@@ -328,16 +331,40 @@ async function route(req: IncomingMessage, res: ServerResponse) {
             );
             return { jobId: id };
           }
-          const plan = decision.proposal;
+          const saved = splitOptions(r.id);
+          if (split[2] === "split-options") {
+            if (!decision.assessed || decision.proposal)
+              reject(409, "This edition does not have a keep recommendation.");
+            if (saved.jobId && saved.status !== "cancelled") return saved;
+            const id = enqueue("split-options", a.title, a.id);
+            run(
+              "UPDATE jobs SET stage='Proposing split titles',state=? WHERE id=?",
+              JSON.stringify({ edition: r.id }),
+              id,
+            );
+            return splitOptions(r.id);
+          }
+          const plan =
+            decision.proposal ??
+            (decision.assessed
+              ? saved.options.find((o) => o.title === b.title)
+              : undefined);
+          if (b.title !== undefined && plan?.title !== b.title)
+            reject(409, "Select a suggested title for the current edition.");
           if (!plan || norm(plan.title) === a.canonical)
             reject(
               409,
               "This edition has no distinct companion recommendation.",
             );
           const existing = one(
-            "SELECT id FROM jobs WHERE json_extract(state,'$.splitBrief.edition')=? AND json_extract(state,'$.splitBrief.role')='companion' AND status!='cancelled' ORDER BY id DESC LIMIT 1",
+            "SELECT id,json_extract(state,'$.splitBrief.companion') AS companion FROM jobs WHERE json_extract(state,'$.splitBrief.edition')=? AND json_extract(state,'$.splitBrief.role')='companion' AND status!='cancelled' ORDER BY id DESC LIMIT 1",
             r.id,
           );
+          if (existing && existing.companion !== plan.title)
+            reject(
+              409,
+              "A different split is already underway for this edition.",
+            );
           if (existing) return { jobId: existing.id };
           const id = enqueue("article", plan.title);
           run(
@@ -420,7 +447,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
             b.action === "ask"
               ? "Identifying topic"
               : b.action === "visualize"
-                ? "Illustrating"
+                ? "Finding a figure"
                 : "Researching";
           const query =
             selection.question ??
@@ -508,6 +535,16 @@ async function route(req: IncomingMessage, res: ServerResponse) {
         "SELECT coalesce(sum(reserved),0) n FROM calls WHERE status!='settled'",
       )!.n,
     });
+  const optionsPath = path.match(/^\/api\/articles\/(\d+)\/split-options$/);
+  if (optionsPath) {
+    const revision = one(
+      "SELECT max(id) AS id FROM revisions WHERE article_id=?",
+      optionsPath[1],
+    )?.id;
+    if (!revision || revision !== Number(url.searchParams.get("revision")))
+      reject(409, "Reload the current edition to view split options.");
+    return json(res, splitOptions(revision));
+  }
   const figureFile = path.match(
     /^\/api\/figures\/([a-f0-9]{64}\.(?:jpg|png|webp))$/,
   );

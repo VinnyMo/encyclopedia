@@ -178,3 +178,18 @@ export function scopeDecision(revision: Row) {
     proposal: check ? JSON.parse(check.state).proposal : null,
   };
 }
+
+export function splitOptions(revision: number) {
+  const job = one(
+    "SELECT id,status,state,error FROM jobs WHERE kind='split-options' AND json_extract(state,'$.edition')=? ORDER BY id DESC LIMIT 1",
+    revision,
+  );
+  return {
+    jobId: job?.id,
+    status: job?.status,
+    error: job?.error,
+    options: (job?.status === "completed"
+      ? JSON.parse(job.state).options
+      : []) as { title: string; reason: string }[],
+  };
+}

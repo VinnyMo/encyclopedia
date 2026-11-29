@@ -1207,3 +1207,41 @@ th:first-child {
 .task-toasts a {
   text-decoration: underline;
 }
+.scope-verdict {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  text-transform: inherit;
+  letter-spacing: inherit;
+}
+.scope-verdict:hover,
+.scope-verdict:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.split-heading,
+.split-choices label {
+  display: flex;
+  align-items: baseline;
+  gap: 0.65rem;
+}
+.split-heading {
+  justify-content: space-between;
+}
+.split-choices {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  color: var(--fg);
+}
+.split-choices label {
+  margin-bottom: 0.8rem;
+  cursor: pointer;
+  font-size: 0.9rem;
+}
+.sentence-menu .split-choices input {
+  flex: none;
+  accent-color: var(--brass);
+}

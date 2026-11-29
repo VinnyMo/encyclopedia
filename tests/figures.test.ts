@@ -4,7 +4,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { acquireFigure } from "../server/figures.ts";
+import { acquireFigure, findSectionFigure } from "../server/figures.ts";
 
 const png = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=",
@@ -177,4 +177,41 @@ test("optional Wikimedia outage returns no figure", async (t) => {
     throw new Error("Offline");
   });
   assert.equal(await acquireFigure("Fixture", dir), null);
+});
+
+test("passage lookup prefers a reusable photograph, then a diagram, and skips synthetic photographs", async (t) => {
+  const fixture = example();
+  const dir = await mkdtemp(join(tmpdir(), "passage-figure-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const selection = {
+    originTitle: "Mars",
+    heading: "Olympus Mons",
+    sentence: "The summit of Olympus Mons contains a caldera.",
+  };
+  const make = (type: string) => {
+    const f = structuredClone(fixture.file);
+    f.title = "File:Mars Olympus Mons " + type + ".png";
+    return f;
+  };
+  let files = [
+    make("diagram"),
+    make("photograph"),
+    make("AI-generated photograph"),
+  ];
+  t.mock.method(globalThis, "fetch", async (input: URL) =>
+    input.hostname === "commons.wikimedia.org"
+      ? Response.json({ query: { pages: files } })
+      : new Response(new Uint8Array(png), {
+          headers: { "content-type": "image/png" },
+        }),
+  );
+  let figure = await findSectionFigure(selection, dir);
+  assert.equal(figure?.kind, "photograph");
+  assert.equal(figure?.title, "Mars Olympus Mons photograph");
+  files[1].imageinfo[0].extmetadata.Restrictions.value = "unavailable";
+  figure = await findSectionFigure(selection, dir);
+  assert.equal(figure?.kind, "diagram");
+  assert.equal(await findSectionFigure(selection, dir, figure?.file), null);
+  files = [make("AI-generated photograph")];
+  assert.equal(await findSectionFigure(selection, dir), null);
 });
