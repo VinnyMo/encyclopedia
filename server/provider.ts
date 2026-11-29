@@ -194,7 +194,7 @@ function schemaFor(stage: Stage) {
   if (stage === "Reviewing") return review;
   return content;
 }
-function formatFor(stage: Stage) {
+function formatFor(stage: Stage, checklist: string[]) {
   // Local validation retains the full limits. Only send the portable strict-schema subset.
   const schema = JSON.parse(
     JSON.stringify(z.toJSONSchema(schemaFor(stage)), (key, val) =>
@@ -212,6 +212,26 @@ function formatFor(stage: Stage) {
         : val,
     ),
   );
+  if (stage === "Reviewing") {
+    const verdict = {
+      type: "object",
+      properties: {
+        supported: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      required: ["supported", "reason"],
+      additionalProperties: false,
+    };
+    schema.properties.findings = {
+      type: "object",
+      properties: Object.fromEntries(
+        checklist.map((key) => [key, { $ref: "#/$defs/verdict" }]),
+      ),
+      required: checklist,
+      additionalProperties: false,
+    };
+    schema.$defs = { verdict };
+  }
   return {
     type: "json_schema" as const,
     name: roles[stage].toLowerCase(),
@@ -380,7 +400,20 @@ export async function perform(
   let response: Response;
   if (hooks.responseId) response = await retrieve(hooks.responseId);
   else {
-    const serialized = JSON.stringify(dataFor(s, input));
+    const checklist =
+      s === "Reviewing"
+        ? [
+            ...pairs(
+              validateContent(input.draft, input.research.sources.length),
+            ),
+          ]
+        : [];
+    if (checklist.length > 200)
+      throw failBefore("Draft exceeds the supported citation-review size.");
+    const serialized = JSON.stringify({
+      ...dataFor(s, input),
+      checklist: s === "Reviewing" ? checklist : undefined,
+    });
     if (Buffer.byteLength(serialized) > maxBytes)
       throw failBefore(
         "Stage input exceeds the configured editorial envelope.",
@@ -402,7 +435,7 @@ export async function perform(
         max_tool_calls: maxWebCalls(),
         include,
       });
-    else params.text = { format: formatFor(s) };
+    else params.text = { format: formatFor(s, checklist) };
     response = await createOnce(() =>
       client.responses.create(params, { signal: hooks.signal }),
     );
@@ -439,6 +472,21 @@ export async function perform(
         if (data.action === "clarify" && new Set(data.choices).size < 2)
           throw new Error("A clarification must include distinct choices.");
       } else if (s === "Reviewing") {
+        // Earlier in-flight Responses used an array. Both formats go through the same exact coverage gate.
+        if (!Array.isArray(result.findings)) {
+          const checks = z
+            .record(
+              z.string(),
+              z.object({ supported: z.boolean(), reason: text(350) }),
+            )
+            .parse(result.findings);
+          result.findings = Object.entries(checks).map(([key, verdict]) => {
+            const [passage, number] = key.split(":");
+            if (key !== passage + ":" + Number(number))
+              throw new Error("Invalid review checklist key.");
+            return { passage, citation: Number(number), ...verdict };
+          });
+        }
         data = validateReview(
           result,
           validateContent(input.draft, input.research.sources.length),

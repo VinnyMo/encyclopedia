@@ -52,3 +52,5 @@ sudo systemd-run --wait --pipe --collect --uid=encyclopedia --gid=encyclopedia \
 ```
 
 Each invocation starts a new private directory under `/var/lib/encyclopedia/smoke-runs` and prints its path. The test's SQLite ledger, matched excerpts, cover and receipt stay there for inspection. Application budget checks apply against this isolated ledger, so the diagnostic allowance is additional to normal library activity. Account-level project limits apply across both. If an allowed envelope cannot fit or the provider reports an ambiguous outcome, inspect this run's receipt and provider activity before authorizing another run.
+
+For a settled smoke run that stopped with “Review omitted required passage and citation checks,” append `--resume=live-XXXXXX` to the same command, using the original directory basename and budget. Deploy the updated worker code first. Recovery reuses the saved research, edited draft and spend ledger. It submits one new review and finishes any queued cover work independently. The original receipt is retained alongside `receipt-resumed.json`. A complete review can still decline publication on editorial grounds.
