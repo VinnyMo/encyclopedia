@@ -1,3 +1,4 @@
+import { extendBudget, budgetFor } from "./budget.ts";
 import {
   createServer,
   type IncomingMessage,
@@ -18,6 +19,7 @@ import {
   setting,
   transaction,
   retryJob,
+  updateArticle,
 } from "./db.ts";
 import { allowed, digest, session, valid } from "./auth.ts";
 const port = setting("PORT", 4783, 1, 65535),
@@ -97,6 +99,7 @@ function jobView(j: Record<string, any>) {
   );
   return {
     uncertain,
+    budget: j.status === "budget" ? budgetFor(j) : undefined,
     issues:
       j.stage === "Editing" && j.status === "failed"
         ? review?.issues
@@ -183,15 +186,25 @@ async function route(req: IncomingMessage, res: ServerResponse) {
         reject(400, "Enter a topic or question (up to 512 characters)");
       return json(res, search(b.query));
     }
-    const action = path.match(/^\/api\/jobs\/(\d+)\/(cancel|retry|clarify)$/);
+    const action = path.match(
+      /^\/api\/jobs\/(\d+)\/(cancel|retry|clarify|fund)$/,
+    );
     if (action)
       return json(
         res,
         transaction(() => {
           const job = one("SELECT * FROM jobs WHERE id=?", action[1]);
           if (!job) reject(404, "Job missing");
-          if (action[2] === "cancel") {
-            if (!["queued", "running", "clarify"].includes(job.status))
+          if (action[2] === "fund") {
+            if (!extendBudget(job, b.allowance))
+              reject(
+                409,
+                "This budget changed. Refresh to see the current allowance.",
+              );
+          } else if (action[2] === "cancel") {
+            if (
+              !["queued", "running", "clarify", "budget"].includes(job.status)
+            )
               reject(409, "Job already stopped");
             run(
               "UPDATE jobs SET status=CASE WHEN status='running' THEN 'cancelling' ELSE 'cancelled' END,updated=? WHERE id=?",
@@ -199,10 +212,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
               job.id,
             );
           } else if (action[2] === "retry") {
-            if (
-              !["failed", "cancelled"].includes(job.status) ||
-              job.attempts >= setting("MAX_ATTEMPTS", 3, 1, 10)
-            )
+            if (!["failed", "cancelled"].includes(job.status))
               reject(409, "Retry unavailable");
             if (
               one(
@@ -237,6 +247,19 @@ async function route(req: IncomingMessage, res: ServerResponse) {
           return { jobId: job.id };
         }),
       );
+    const update = path.match(/^\/api\/articles\/(\d+)\/update$/);
+    if (update)
+      return json(
+        res,
+        transaction(() => {
+          const article = one(
+            "SELECT * FROM articles WHERE id=? AND published=1",
+            update[1],
+          );
+          if (!article) reject(404, "Published volume missing");
+          return { jobId: updateArticle(article) };
+        }),
+      );
     const cover = path.match(/^\/api\/articles\/(\d+)\/cover$/);
     if (cover)
       return json(
@@ -245,7 +268,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
           const a = one("SELECT * FROM articles WHERE id=?", cover[1]);
           if (!a) reject(404, "Volume missing");
           const pending = one(
-            "SELECT id FROM jobs WHERE article_id=? AND kind='cover' AND status IN ('queued','running')",
+            "SELECT id FROM jobs WHERE article_id=? AND kind='cover' AND status IN ('queued','running','budget')",
             a.id,
           );
           return { jobId: pending?.id ?? enqueue("cover", a.title, a.id) };

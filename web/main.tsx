@@ -148,10 +148,10 @@ function App() {
       setErr(message(e));
     }
   }
-  async function cover() {
+  async function requestArticleJob(action: "cover" | "update") {
     try {
       const r = await api<{ jobId: number }>(
-        "/articles/" + articleId + "/cover",
+        "/articles/" + articleId + "/" + action,
         {},
       );
       location.assign("/?job=" + r.jobId);
@@ -277,7 +277,8 @@ function App() {
                 detail={detail}
                 revision={rev}
                 search={search}
-                requestCover={cover}
+                requestCover={() => requestArticleJob("cover")}
+                requestUpdate={() => requestArticleJob("update")}
               />
             </main>
           ) : (

@@ -116,6 +116,34 @@ test("Owner HTTP workflow survives both processes restarting", async () => {
       ).json(),
       { articleId: 1 },
     );
+    const refresh = await (await post("articles/1/update", {})).json();
+    assert.ok(refresh.jobId);
+    assert.deepEqual(
+      await (await post("articles/1/update", {})).json(),
+      refresh,
+    );
+    assert.equal(
+      one("SELECT stage FROM jobs WHERE id=?", refresh.jobId)!.stage,
+      "Researching",
+    );
+    run("UPDATE jobs SET status='budget' WHERE id=?", refresh.jobId);
+    assert.equal(
+      (await post("jobs/" + refresh.jobId + "/fund", { allowance: 3 }, "bad"))
+        .status,
+      403,
+    );
+    assert.equal(
+      (await post("jobs/" + refresh.jobId + "/fund", { allowance: 3 })).status,
+      200,
+    );
+    assert.equal(
+      (await post("jobs/" + refresh.jobId + "/fund", { allowance: 3 })).status,
+      409,
+    );
+    assert.equal(
+      one("SELECT allowance FROM articles WHERE id=1")!.allowance,
+      6,
+    );
     const secretPaths = [
       "/.env",
       "/server/provider.ts",

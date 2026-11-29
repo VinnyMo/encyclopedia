@@ -31,7 +31,7 @@ Prompt templates live in [server/prompts.ts](../server/prompts.ts). The libraria
 
 The source registry accepts only HTTPS URLs supplied by structured web annotations. A bounded fetcher pins a public DNS address for each connection, revalidates redirects and enforces time and size limits. It removes scripts, styles and common page chrome. A source enters the numbered registry only if a short quoted excerpt can be matched in the fetched page after case, whitespace and typographic normalization. The source record retains its provider title, URL, domain, retrieval date, available publication metadata, matched evidence and citation offsets. The author receives numbered excerpts. The reviewer must account for every cited passage and identify unsupported assertions. This combination supports source inspection. AI can still misinterpret a correctly quoted source, overlook disagreement or omit important context.
 
-Pages requiring JavaScript, payment or authentication and PDF-only references cannot currently supply matched text. The researcher is asked to seek accessible primary HTML sources and independent corroboration. A research run with no admissible evidence stops before drafting. The article remains AI-authored.
+Pages requiring JavaScript, payment or authentication and PDF-only references cannot currently supply matched text. The researcher is asked to seek accessible primary HTML sources and independent corroboration. When a completed paid search yields no admissible evidence, the researcher tries other accessible sources within the volume allowance before drafting. The article remains AI-authored.
 
 ## Reconciliation and artwork
 
@@ -41,7 +41,7 @@ The illustrator submits a separate text-to-image request. Covers are subject-spe
 
 ## Optional capped real integration test
 
-After installing the worker credential and release, run the command below manually to authorize **one real run with a separate $0.75 allowance**. Choose a lower amount by changing the final argument. The CLI requires an explicit positive amount, caps it at $2, and honors any smaller configured daily, monthly or article limit. It tests a fixed astronomy question, actual model calls and source retrieval, a cover, a duplicate revisit, and reopening the database. One article job and one cover job run sequentially in this diagnostic. Automatic paid retries are disabled.
+After installing the worker credential and release, run the command below manually to authorize **one real run with a separate $0.75 allowance**. Choose a lower amount by changing the final argument. The CLI requires an explicit positive amount, caps it at $2,. It tests a fixed astronomy question, actual model calls and source retrieval, a cover, a duplicate revisit, and reopening the database. One article job and one cover job run sequentially in this diagnostic. Automatic paid retries are disabled.
 
 ```bash
 sudo systemd-run --wait --pipe --collect --uid=encyclopedia --gid=encyclopedia \

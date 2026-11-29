@@ -16,6 +16,7 @@ export type Job = {
   error?: string;
   uncertain?: boolean;
   issues?: string[];
+  budget?: { allowance: number; estimate: number };
   choices: string[];
   kind: string;
   stages?: { stage: string; status: string }[];

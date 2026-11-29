@@ -21,7 +21,7 @@ export function transaction<T>(fn: () => T): T {
 }
 transaction(() => {
   const version = Number(db.prepare("PRAGMA user_version").get()?.user_version);
-  if (version > 1) throw new Error("Database requires a newer version");
+  if (version > 2) throw new Error("Database requires a newer version");
   if (version === 0)
     db.exec(`
     CREATE TABLE owner(id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);
@@ -38,6 +38,14 @@ transaction(() => {
     CREATE TABLE stages(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES jobs,stage TEXT NOT NULL,created TEXT NOT NULL);
     CREATE TABLE calls(id INTEGER PRIMARY KEY,job_id INTEGER NOT NULL REFERENCES jobs,stage TEXT NOT NULL,model TEXT NOT NULL DEFAULT '',created TEXT NOT NULL,status TEXT NOT NULL,reserved REAL NOT NULL,response_id TEXT,duration INTEGER NOT NULL DEFAULT 0,input INTEGER NOT NULL DEFAULT 0,output INTEGER NOT NULL DEFAULT 0,cached INTEGER NOT NULL DEFAULT 0,searches INTEGER NOT NULL DEFAULT 0,images INTEGER NOT NULL DEFAULT 0,cost REAL NOT NULL DEFAULT 0,retries INTEGER NOT NULL DEFAULT 0);
     PRAGMA user_version=1;
+  `);
+  if (version < 2)
+    db.exec(`
+    ALTER TABLE articles ADD COLUMN allowance INTEGER NOT NULL DEFAULT 3;
+    ALTER TABLE jobs ADD COLUMN allowance INTEGER NOT NULL DEFAULT 3;
+    ALTER TABLE jobs ADD COLUMN required_usd REAL NOT NULL DEFAULT 0;
+    CREATE INDEX calls_job ON calls(job_id);
+    PRAGMA user_version=2;
   `);
 });
 type Row = Record<string, any>;
@@ -99,7 +107,7 @@ export function search(query: string) {
     const pending = hit
       ? null
       : one(
-          "SELECT id FROM jobs WHERE term=? AND kind='article' AND status IN ('queued','running','clarify') ORDER BY id DESC LIMIT 1",
+          "SELECT id FROM jobs WHERE term=? AND kind='article' AND status IN ('queued','running','clarify','budget') ORDER BY id DESC LIMIT 1",
           term,
         );
     const jobId = hit ? null : (pending?.id ?? enqueue("article", query));
@@ -132,4 +140,23 @@ export function retryJob(job: Record<string, any>) {
     now(),
     job.id,
   );
+}
+
+export function updateArticle(article: Row) {
+  const pending = one(
+    "SELECT id FROM jobs WHERE article_id=? AND json_extract(state,'$.refresh')=1 AND status IN ('queued','running','budget')",
+    article.id,
+  );
+  if (pending) return pending.id;
+  const id = enqueue("article", article.title, article.id);
+  run(
+    "UPDATE jobs SET stage='Researching',state=? WHERE id=?",
+    JSON.stringify({
+      refresh: true,
+      title: article.title,
+      category: article.category,
+    }),
+    id,
+  );
+  return id;
 }

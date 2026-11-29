@@ -274,7 +274,9 @@ export function Work({
                 <h3>{j.query}</h3>
               </div>
               <span className="job-state" role="status">
-                {formatStage(j.status)}
+                {j.status === "budget"
+                  ? "Awaiting budget approval"
+                  : formatStage(j.status)}
                 {!done && j.stage ? " · " + formatStage(j.stage) : ""}
               </span>
             </div>
@@ -290,6 +292,13 @@ export function Work({
                 </ul>
               </details>
             )}
+            {j.budget && (
+              <p>
+                Estimated usage and outstanding reservations total $
+                {j.budget.estimate.toFixed(2)} of ${j.budget.allowance}. The
+                next stage needs a larger allowance.
+              </p>
+            )}
             {j.error && <p>{j.error}</p>}
             {!!j.issues?.length && (
               <details>
@@ -302,6 +311,16 @@ export function Work({
               </details>
             )}
             <div className="actions">
+              {j.budget && (
+                <button
+                  disabled={busy === j.id}
+                  onClick={() =>
+                    void run(j, "fund", { allowance: j.budget!.allowance })
+                  }
+                >
+                  Authorize $3 more and continue
+                </button>
+              )}
               {j.choices?.map((choice) => (
                 <button
                   key={choice}
@@ -333,7 +352,9 @@ export function Work({
                   {j.issues?.length ? "Continue editing" : "Retry stage"}
                 </button>
               )}
-              {["queued", "running", "clarify"].includes(j.status) && (
+              {["queued", "running", "clarify", "budget"].includes(
+                j.status,
+              ) && (
                 <button
                   disabled={busy === j.id}
                   onClick={() => void run(j, "cancel")}

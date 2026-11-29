@@ -58,7 +58,7 @@ To run the optional real provider smoke test after provisioning, use the explici
 
 ## Settings and updates
 
-Edit model, reasoning, price and spending settings with `sudoedit /etc/encyclopedia/application.env`. The installer supplies initial daily, monthly and per-article limits of USD 25, 100 and 10, maximum attempts of 3 and concurrency of 2. The environment reference lists the accepted variable names. Production paths, origin and port are defined by the installer and must match the Nginx upstream and health checks. Keep those three settings out of custom environment overrides. Keep the key in the dedicated worker file. See [API integration](API.md) and the [example environment](../.env.example).
+Edit model, reasoning, price and concurrency settings with `sudoedit /etc/encyclopedia/application.env`. Each volume has a cumulative $3 estimated allowance. The owner can authorize additional $3 increments on a paused job. Earlier daily, monthly, per-article and attempt-count environment settings are ignored by the library after upgrade. The isolated smoke test retains its explicit diagnostic cap. The environment reference lists the accepted variable names. Production paths, origin and port are defined by the installer and must match the Nginx upstream and health checks. Keep those three settings out of custom environment overrides. Keep the key in the dedicated worker file. See [API integration](API.md) and the [example environment](../.env.example).
 
 Load general changes with `sudo systemctl restart encyclopedia.service encyclopedia-worker.service`. For key rotation, run the credential helper again, wait until current generation jobs finish and restart only `encyclopedia-worker.service`. The existing key can then be revoked in the OpenAI project.
 

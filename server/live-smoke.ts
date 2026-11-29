@@ -50,17 +50,7 @@ if (resume) {
     );
 }
 process.env.DATA_DIR = isolated;
-for (const variable of [
-  "ARTICLE_LIMIT_USD",
-  "DAILY_LIMIT_USD",
-  "MONTHLY_LIMIT_USD",
-]) {
-  const configured = Number(process.env[variable] ?? budget);
-  if (!Number.isFinite(configured) || configured < 0)
-    throw new Error("Invalid configured spending limit.");
-  process.env[variable] = String(Math.min(budget, configured));
-}
-process.env.MAX_ATTEMPTS = "1";
+process.env.SMOKE_LIMIT_USD = String(budget);
 console.log("Private live test directory: " + isolated);
 
 const { db, search, all, one, transaction, run } = await import("./db.ts");

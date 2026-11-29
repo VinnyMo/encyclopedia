@@ -1,3 +1,4 @@
+import { budgetFor } from "./budget.ts";
 import { writeFileSync, renameSync } from "node:fs";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -59,11 +60,16 @@ function resolveSubject(job: Row, state: Row, result: Row) {
   const key = norm(result.title);
   if (!key) throw new Error("Invalid topic title");
   let article =
+    (result.targetId && ["expand", "revisit"].includes(result.action)
+      ? one("SELECT * FROM articles WHERE id=?", result.targetId)
+      : undefined) ??
     one("SELECT * FROM articles WHERE canonical=?", key) ??
     one(
       "SELECT a.* FROM articles a JOIN aliases x ON x.article_id=a.id WHERE x.term=?",
       key,
     );
+  if (!article && ["expand", "revisit"].includes(result.action))
+    throw new Error("Selected existing volume could not be resolved.");
   if (!article) {
     const id = Number(
       run(
@@ -83,6 +89,12 @@ function resolveSubject(job: Row, state: Row, result: Row) {
     enqueue("cover", article.title, id);
   }
   attach(job, article.id);
+  if (job.allowance > 3)
+    run(
+      "UPDATE articles SET allowance=allowance+? WHERE id=?",
+      job.allowance - 3,
+      article.id,
+    );
   if (article.published && result.action === "revisit") {
     if (!state.choice)
       run("INSERT OR IGNORE INTO aliases VALUES(?,?)", job.term, article.id);
@@ -107,10 +119,19 @@ function publish(job: Row, state: Row) {
   const latest =
     one("SELECT max(id) rev FROM revisions WHERE article_id=?", job.article_id)
       ?.rev ?? null;
-  if (latest !== state.baseRevision)
-    throw new Error(
-      "Another revision was published. Submit the question again to incorporate it.",
+  if (latest !== state.baseRevision) {
+    advance(
+      job,
+      {
+        title: state.title,
+        category: state.category,
+        refresh: state.refresh,
+        choice: state.choice,
+      },
+      "Researching",
     );
+    return;
+  }
   const calls = all(
     "SELECT stage,model,response_id,cost FROM calls WHERE job_id=?",
     job.id,
@@ -157,13 +178,17 @@ function taskInput(job: Row, state: Row) {
     : null;
   const prior = article?.published
     ? one(
-        "SELECT content,sources FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT created,content,sources FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1",
         article.id,
       )
     : null;
   const suggested =
     job.stage === "Identifying topic"
       ? [
+          ...all(
+            "SELECT * FROM articles WHERE instr(' ' || ? || ' ', ' ' || canonical || ' ')>0 ORDER BY length(canonical) DESC LIMIT 12",
+            norm(state.choice || job.query),
+          ),
           ...candidates(state.choice || job.query),
           ...all("SELECT * FROM articles ORDER BY id DESC LIMIT 48"),
         ]
@@ -175,7 +200,14 @@ function taskInput(job: Row, state: Row) {
     title: article?.title,
     category: article?.category,
     prior: prior
-      ? { ...JSON.parse(prior.content), sources: JSON.parse(prior.sources) }
+      ? {
+          ...JSON.parse(prior.content),
+          reviewed: prior.created,
+          sources: JSON.parse(prior.sources).map((s: Row) => ({
+            url: s.url,
+            title: s.title,
+          })),
+        }
       : null,
     candidates: [
       ...new Map(
@@ -186,6 +218,10 @@ function taskInput(job: Row, state: Row) {
             title: a.title,
             category: a.category,
             summary: a.summary.slice(0, 400),
+            headings: one(
+              "SELECT group_concat(json_extract(s.value,'$.heading'), ' | ') AS headings FROM json_each((SELECT content FROM revisions WHERE article_id=? ORDER BY id DESC LIMIT 1), '$.sections') s",
+              a.id,
+            )?.headings?.slice(0, 350),
           },
         ]),
       ).values(),
@@ -195,28 +231,20 @@ function taskInput(job: Row, state: Row) {
 function reserve(job: Row, amount: number, model: string) {
   if (!Number.isFinite(amount) || amount <= 0)
     throw new Error("Invalid stage cost reservation");
-  const today = now().slice(0, 10);
-  const sum = (where: string, ...args: (string | number)[]) =>
-    Number(
-      one(
-        "SELECT coalesce(sum(CASE WHEN c.status='settled' THEN c.cost ELSE c.reserved END),0) AS n FROM calls c JOIN jobs j ON j.id=c.job_id WHERE " +
-          where,
-        ...args,
-      )?.n,
+  const budget = budgetFor(job);
+  // A diagnostic has its own explicitly authorized, non-renewable cap.
+  const smoke = process.env.SMOKE_LIMIT_USD;
+  if (smoke && budget.estimate + amount > setting("SMOKE_LIMIT_USD", 0))
+    throw new Error("Smoke test spending limit reached");
+  if (budget.estimate + amount > budget.allowance) {
+    run(
+      "UPDATE jobs SET status='budget',error='',required_usd=?,updated=? WHERE id=? AND status='running'",
+      amount,
+      now(),
+      job.id,
     );
-  const recent = (date: string) =>
-    sum("(c.created>=? OR c.status IN ('open','uncertain'))", date);
-  if (
-    recent(today) + amount > setting("DAILY_LIMIT_USD", 25) ||
-    recent(today.slice(0, 7)) + amount > setting("MONTHLY_LIMIT_USD", 100)
-  )
-    throw new Error("Spending limit reached");
-  // Include the originating librarian call as soon as its job is attached.
-  const total = job.article_id
-    ? sum("j.article_id=?", job.article_id)
-    : sum("j.id=?", job.id);
-  if (total + amount > setting("ARTICLE_LIMIT_USD", 10))
-    throw new Error("Volume spending limit reached");
+    return 0;
+  }
   return Number(
     run(
       "INSERT INTO calls(job_id,stage,model,created,status,reserved,retries) VALUES(?,?,?,?,'open',?,?)",
@@ -241,6 +269,19 @@ function settle(id: number, usage: Row, elapsed: number) {
     elapsed,
     id,
   );
+  const job = one(
+    "SELECT j.article_id FROM jobs j JOIN calls c ON c.job_id=j.id WHERE c.id=?",
+    id,
+  );
+  if (job?.article_id) {
+    const { estimate, allowance } = budgetFor(job);
+    run(
+      "UPDATE jobs SET status='queued',updated=? WHERE article_id=? AND status='budget' AND required_usd<=?",
+      now(),
+      job.article_id,
+      allowance - estimate,
+    );
+  }
 }
 export function recover() {
   transaction(() => {
@@ -282,7 +323,7 @@ export async function tick(provider: Provider) {
       job.stage,
     );
     const input = taskInput(job, state);
-    if (job.stage === "Researching")
+    if (job.stage === "Researching" && !Object.hasOwn(state, "baseRevision"))
       state.baseRevision =
         one(
           "SELECT max(id) rev FROM revisions WHERE article_id=?",
@@ -300,6 +341,7 @@ export async function tick(provider: Provider) {
             provider.modelFor?.(job.stage) ?? "fixture",
           ),
         );
+    if (!callId && !replay) return true;
     const response = await provider.perform(job.stage, input, {
       responseId: replay || pending?.response_id,
       sent: (id) => {
@@ -322,31 +364,69 @@ export async function tick(provider: Provider) {
         case "Identifying topic":
           resolveSubject(job, state, data);
           break;
-        case "Researching":
-          advance(job, { ...state, research: data }, "Writing");
+        case "Researching": {
+          if (!data.sources.length && data.researchHint) {
+            advance(
+              job,
+              { ...state, researchHint: data.researchHint },
+              "Researching",
+            );
+            break;
+          }
+          delete state.researchHint;
+          // Retain source numbering so existing draft citations still point to the same URLs.
+          const priorSources =
+            !state.refresh && !state.research && state.baseRevision
+              ? JSON.parse(
+                  one(
+                    "SELECT sources FROM revisions WHERE id=?",
+                    state.baseRevision,
+                  )!.sources,
+                )
+              : [];
+          const earlier = state.research;
+          const sources = new Map<string, Row>(
+            (earlier?.sources ?? priorSources).map((source: Row) => [
+              source.url,
+              source,
+            ]),
+          );
+          for (const source of data.sources) sources.set(source.url, source);
+          const research = {
+            ...data,
+            sources: [...sources.values()],
+            annotations: [
+              ...(earlier?.annotations ?? []),
+              ...(data.annotations ?? []),
+            ],
+            consulted: [
+              ...new Set([
+                ...(earlier?.consulted ?? []),
+                ...(data.consulted ?? []),
+              ]),
+            ],
+          };
+          advance(
+            job,
+            { ...state, research },
+            state.draft ? "Editing" : "Writing",
+          );
           break;
+        }
         case "Writing":
         case "Editing":
           advance(job, { ...state, draft: data }, "Reviewing");
           break;
         case "Reviewing": {
-          const edits = one(
-            "SELECT COUNT(*) AS n FROM stages WHERE job_id=? AND stage='Editing'",
-            job.id,
-          )!.n;
-          const hold = !data.approved && edits >= 2;
           advance(
             job,
             { ...state, review: data, corrections: !data.approved },
-            data.approved ? "Publishing" : "Editing",
-            hold ? "failed" : "queued",
+            data.approved
+              ? "Publishing"
+              : data.needsResearch
+                ? "Researching"
+                : "Editing",
           );
-          if (hold)
-            run(
-              "UPDATE jobs SET error=? WHERE id=?",
-              "The reviewer requested more changes after two editing passes. Continue editing to address the findings.",
-              job.id,
-            );
           break;
         }
         case "Illustrating": {

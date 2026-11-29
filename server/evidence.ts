@@ -161,6 +161,8 @@ type Source = {
   annotations: Annotation[];
 };
 
+export class MissingEvidence extends Error {}
+
 export async function groundResearch(
   output: Item[],
   fetchPage = async (raw: string) =>
@@ -276,7 +278,7 @@ export async function groundResearch(
     for (const s of group) if (s) sources.push(s);
   }
   if (!sources.length)
-    throw new Error(
+    throw new MissingEvidence(
       "No cited excerpt could be matched to a retrievable source page.",
     );
   const brief = sources.map((s, i) => ({

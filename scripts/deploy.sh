@@ -180,10 +180,6 @@ mv -fT "$app/.next-${snap##*/}" "$app/current"
 if [[ ! -f "$conf/application.env" ]]; then
     install -m 0600 /dev/null "$conf/application.env"
     cat > "$conf/application.env" <<'CONFIG'
-DAILY_LIMIT_USD=25
-MONTHLY_LIMIT_USD=100
-ARTICLE_LIMIT_USD=10
-MAX_ATTEMPTS=3
 CONCURRENCY=2
 CONFIG
 fi

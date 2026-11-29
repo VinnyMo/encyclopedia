@@ -39,11 +39,13 @@ export function Reader({
   detail: d,
   revision,
   requestCover,
+  requestUpdate,
   search,
 }: {
   detail: Detail;
   revision: number | null;
   requestCover: () => Promise<void>;
+  requestUpdate: () => Promise<void>;
   search: (v: string) => Promise<void>;
 }) {
   const [create, setCreate] = useState(""),
@@ -209,6 +211,20 @@ export function Reader({
         <Cover article={a} />
         <div>
           <small>Library copy · {volume(a.id)}</small>
+          <button
+            disabled={busy}
+            title="Research current sources and prepare an updated edition"
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await requestUpdate();
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Update
+          </button>
           <button onClick={() => void copy()}>
             {copied || "Copy article link"}
           </button>

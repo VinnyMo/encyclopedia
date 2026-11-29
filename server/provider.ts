@@ -5,7 +5,7 @@ import type {
 } from "openai/resources/responses/responses";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
-import { groundResearch } from "./evidence.ts";
+import { groundResearch, MissingEvidence } from "./evidence.ts";
 import { boundary, prompts } from "./prompts.ts";
 
 const text = (limit: number) => z.string().trim().min(1).max(limit);
@@ -58,11 +58,13 @@ type Inputs = {
   query?: string;
   title?: string;
   category?: string;
-  candidates?: unknown;
+  candidates?: { id: number; title: string }[];
+  refresh?: boolean;
+  researchHint?: string;
   prior?: unknown;
   research?: any;
   draft?: unknown;
-  review?: unknown;
+  review?: { issues?: string[] };
   choice?: string;
 };
 type Usage = {
@@ -164,7 +166,9 @@ export function validateContent(value: unknown, sourceCount: number) {
   return article;
 }
 export function validateReview(value: unknown, draft: Content) {
-  const decision = review.parse(value);
+  const decision = review
+    .extend({ needsResearch: z.boolean().optional() })
+    .parse(value);
   const expected = pairs(draft);
   const remaining = new Set(expected);
   let allSupported = true;
@@ -182,7 +186,10 @@ export function validateReview(value: unknown, draft: Content) {
   if (remaining.size)
     throw new Error("Review omitted required passage and citation checks.");
   decision.approved =
-    decision.approved && allSupported && !decision.issues.length;
+    decision.approved &&
+    !decision.needsResearch &&
+    allSupported &&
+    !decision.issues.length;
   if (!decision.approved && !decision.issues.length)
     throw new Error(
       "Review declined publication without specifying a correction.",
@@ -190,8 +197,10 @@ export function validateReview(value: unknown, draft: Content) {
   return decision;
 }
 function schemaFor(stage: Stage) {
-  if (stage === "Identifying topic") return topic;
-  if (stage === "Reviewing") return review;
+  if (stage === "Identifying topic")
+    return topic.extend({ targetId: z.number().int().positive().nullable() });
+  if (stage === "Reviewing")
+    return review.extend({ needsResearch: z.boolean() });
   return content;
 }
 function formatFor(stage: Stage, checklist: string[]) {
@@ -248,7 +257,18 @@ function dataFor(stage: Stage, input: Inputs) {
   };
   if (stage === "Identifying topic")
     return { ...subject, candidates: input.candidates };
-  if (stage === "Researching") return { ...subject, priorEdition: input.prior };
+  if (stage === "Researching")
+    return {
+      ...subject,
+      priorEdition: input.prior,
+      refresh: input.refresh,
+      asOf: new Date().toISOString().slice(0, 10),
+      researchGaps: [
+        ...(input.review?.issues ?? []),
+        ...(input.researchHint ? [input.researchHint] : []),
+      ],
+      draft: input.draft,
+    };
   const sources = input.research?.sources?.map((s: any, i: number) => ({
     number: i + 1,
     title: s.title,
@@ -468,7 +488,18 @@ export async function perform(
     } else {
       const result = JSON.parse(response.output_text);
       if (s === "Identifying topic") {
-        data = topic.parse(result);
+        data = topic
+          .extend({
+            targetId: z.number().int().positive().nullable().optional(),
+          })
+          .parse(result);
+        const targetId = data.targetId;
+        if (
+          targetId != null &&
+          (!input.candidates?.some((candidate) => candidate.id === targetId) ||
+            !["expand", "revisit"].includes(data.action))
+        )
+          throw new Error("Librarian selected an invalid existing volume.");
         if (data.action === "clarify" && new Set(data.choices).size < 2)
           throw new Error("A clarification must include distinct choices.");
       } else if (s === "Reviewing") {
@@ -495,6 +526,19 @@ export async function perform(
     }
     return { data, usage };
   } catch (error) {
+    if (
+      s === "Researching" &&
+      error instanceof MissingEvidence &&
+      usage.cost > 0
+    )
+      return {
+        data: {
+          sources: [],
+          researchHint:
+            "Previous excerpts could not be matched. Try different authoritative, accessible HTML pages and quote their text exactly.",
+        },
+        usage,
+      };
     // SDK messages can include excerpts or complete inputs; expose only our bounded diagnostics.
     const msg =
       error instanceof SyntaxError || error instanceof z.ZodError

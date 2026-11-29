@@ -94,11 +94,11 @@ test("Private collection lifecycle with deterministic provider fixtures", async 
   );
   await t.test("preflight limits hold before creating a request", async () => {
     const id = enqueue("cover", "Cover", 1);
-    process.env.DAILY_LIMIT_USD = "0";
+    process.env.SMOKE_LIMIT_USD = "0";
     await drain();
     assert.match(one("SELECT error FROM jobs WHERE id=?", id)!.error, /limit/);
     assert.equal(one("SELECT count(*) n FROM calls WHERE job_id=?", id)!.n, 0);
-    delete process.env.DAILY_LIMIT_USD;
+    delete process.env.SMOKE_LIMIT_USD;
   });
   await t.test(
     "unknown paid result is stranded with its reservation, recoverable response is retrieved",

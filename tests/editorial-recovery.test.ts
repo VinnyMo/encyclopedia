@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixture } from "./fixture.ts";
 import type { Provider } from "../server/queue.ts";
-test("recover an older settled rejection, edit using its feedback, and hold with actionable findings at the limit", async () => {
+test("recover an older settled rejection, edit using its feedback, and keep addressing specific findings after two edits", async () => {
   const dir = mkdtempSync(join(tmpdir(), "encyclopedia-edits-"));
   process.env.DATA_DIR = dir;
   const { db, search, run, one, retryJob } = await import("../server/db.ts");
@@ -52,11 +52,10 @@ test("recover an older settled rejection, edit using its feedback, and hold with
     await tick(reviewer);
     finding = "Outstanding issue after the second edit";
     await tick(reviewer);
-    assert.equal(current().status, "failed");
+    assert.equal(current().status, "queued");
     assert.equal(current().stage, "Editing");
     assert.deepEqual(JSON.parse(current().state).review.issues, [finding]);
     assert.equal(one("SELECT count(*) n FROM revisions")!.n, 0);
-    retryJob(current());
     await tick(reviewer);
     await tick(fixture);
     await tick(fixture);
